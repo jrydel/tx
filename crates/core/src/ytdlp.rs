@@ -169,13 +169,9 @@ async fn captions(info: &Value, lang: Option<&str>) -> Result<Option<(Vec<Seg>, 
 /// Progress callback for long local transcriptions: (seconds done, total seconds).
 pub type Progress = Box<dyn Fn(&str) + Send + Sync>;
 
-pub async fn fetch(
-    url: &str,
-    lang: Option<&str>,
-    force_whisper: bool,
-    model: &str,
-    progress: &Progress,
-) -> Result<Transcript> {
+/// Metadata of the video at `url` from yt-dlp, and the playlist item to use when the URL holds several
+/// (an X post with several media items).
+pub async fn info(url: &str, progress: &Progress) -> Result<(Value, Option<u64>)> {
     let mut info = json(vec![
         "-J".into(),
         "--skip-download".into(),
@@ -196,6 +192,17 @@ pub async fn fetch(
         info = entries[0].clone();
         item = Some(info["playlist_index"].as_u64().unwrap_or(1));
     }
+    Ok((info, item))
+}
+
+pub async fn fetch(
+    url: &str,
+    lang: Option<&str>,
+    force_whisper: bool,
+    model: &str,
+    progress: &Progress,
+) -> Result<Transcript> {
+    let (info, item) = info(url, progress).await?;
     let got = if force_whisper {
         None
     } else {

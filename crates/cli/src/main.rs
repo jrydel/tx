@@ -2,10 +2,10 @@
 #![recursion_limit = "256"]
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::io::{IsTerminal, Write};
 use std::process::{ExitCode, Stdio};
-use tx_core::{agent, captions, db, paths, report, ytdlp};
+use tx_core::{agent, captions, db, paths, precise, report, ytdlp};
 
 mod agents;
 mod guide;
@@ -45,7 +45,7 @@ struct Cli {
     #[arg(short, long)]
     chat: bool,
     /// Agent and optional model: codex[:MODEL] or claude[:MODEL]; overrides TX_AGENT/TX_CHAT_AGENT
-    #[arg(short = 'g', long, value_name = "AGENT[:MODEL]", requires_all = ["urls", "analysis_mode"])]
+    #[arg(short = 'g', long, value_name = "AGENT[:MODEL]", requires = "urls")]
     agent: Option<agents::Selection>,
     /// Caption/audio language code, e.g. en, cs (default: video language, then en)
     #[arg(short, long)]
@@ -59,12 +59,150 @@ struct Cli {
     /// Omit [mm:ss] paragraph markers
     #[arg(short = 'T', long)]
     no_timestamps: bool,
+    /// Most accurate transcript: align YouTube captions, Parakeet (local) and optionally Whisper word by
+    /// word, let your agent settle the disagreements (-g picks it); first run downloads ~700 MB of models
+    #[arg(long, conflicts_with = "whisper")]
+    precise: bool,
+    /// Transcripts --precise combines (the first available is the pivot: parakeet, captions, whisper)
+    #[arg(long, value_enum, value_delimiter = ',', default_values_t = [SourceArg::Captions, SourceArg::Parakeet], requires = "precise")]
+    sources: Vec<SourceArg>,
+    /// Label who speaks (diarization; --precise)
+    #[arg(long, requires = "precise")]
+    speakers: bool,
+    /// Do not ask the agent to settle disagreements; keep the Parakeet wording (--precise)
+    #[arg(long, requires = "precise")]
+    no_adjudicate: bool,
+    /// Use the auto-generated captions even when a manual track exists (--precise)
+    #[arg(long, requires = "precise")]
+    auto_captions: bool,
+    /// File of names and terms, one per line, to help spelling (--precise; also read from the data folder's glossary.txt)
+    #[arg(long, value_name = "FILE", requires = "precise")]
+    glossary: Option<std::path::PathBuf>,
+    /// Write the words with timings, agreement status and the agent's decisions here (--precise)
+    #[arg(long, value_name = "FILE", requires = "precise")]
+    json: Option<std::path::PathBuf>,
+    /// Write each source's text, the combined text before and after the agent, and the JSON here (--precise)
+    #[arg(long, value_name = "DIR", requires = "precise")]
+    dump_dir: Option<std::path::PathBuf>,
     /// Ignore the cached transcript
     #[arg(short, long)]
     refresh: bool,
     /// How many links to review at once, with several and -q
     #[arg(short = 'j', long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..=8), requires = "review")]
     jobs: u16,
+    /// Whether -m was given (--precise transcribes with whisper large-v3-turbo otherwise)
+    #[arg(skip)]
+    model_given: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum SourceArg {
+    Captions,
+    Parakeet,
+    Whisper,
+}
+
+/// `--precise` settings, read from the command line before `run` takes it apart.
+struct PreciseCfg {
+    options: precise::Options,
+    adjudicate: bool,
+    selection: Option<agents::Selection>,
+    json: Option<std::path::PathBuf>,
+    dump_dir: Option<std::path::PathBuf>,
+}
+
+impl PreciseCfg {
+    fn from_cli(cli: &Cli) -> Option<Self> {
+        if !cli.precise {
+            return None;
+        }
+        let sources = [
+            (SourceArg::Parakeet, precise::Source::Parakeet),
+            (SourceArg::Captions, precise::Source::Captions),
+            (SourceArg::Whisper, precise::Source::Whisper),
+        ]
+        .into_iter()
+        .filter(|(arg, _)| cli.sources.contains(arg))
+        .map(|(_, source)| source)
+        .collect();
+        Some(Self {
+            options: precise::Options {
+                url: String::new(),
+                lang: cli.lang.clone(),
+                sources,
+                speakers: cli.speakers,
+                auto_captions: cli.auto_captions,
+                glossary_file: cli.glossary.clone(),
+                whisper_model: if cli.model_given {
+                    cli.model.clone()
+                } else {
+                    "large-v3-turbo".into()
+                },
+                refresh: cli.refresh,
+                agent: None,
+            },
+            adjudicate: !cli.no_adjudicate,
+            selection: cli.agent.clone(),
+            json: cli.json.clone(),
+            dump_dir: cli.dump_dir.clone(),
+        })
+    }
+
+    /// The agent that settles disagreements, if there is one.
+    fn agent(&self) -> Option<precise::AgentCmd> {
+        if !self.adjudicate {
+            return None;
+        }
+        match agents::Selection::resolve(self.selection.as_ref(), false) {
+            Ok(command) => {
+                let program = command
+                    .0
+                    .file_stem()
+                    .map_or_else(|| "agent".into(), |s| s.to_string_lossy().into_owned());
+                let label = match command.1.iter().position(|a| a == "--model") {
+                    Some(i) if i + 1 < command.1.len() => format!("{program}:{}", command.1[i + 1]),
+                    _ => program,
+                };
+                Some(precise::AgentCmd { label, command })
+            }
+            Err(e) => {
+                eprintln!(
+                    "tx: no agent to settle disagreements ({e:#}); keeping the first source's wording"
+                );
+                None
+            }
+        }
+    }
+
+    async fn run(&self, url: &str) -> Result<precise::Report> {
+        let progress: ytdlp::Progress = Box::new(|m| eprintln!("tx: {m}"));
+        let mut options = self.options.clone();
+        options.url = url.to_string();
+        options.agent = self.agent();
+        let started = std::time::Instant::now();
+        let report = precise::run(&options, &progress).await?;
+        let c = &report.output.counts;
+        eprintln!(
+            "tx: {} words: {} agree, {} majority, {} single, {} adjudicated, {} unresolved; {} decisions ({} accepted), {} agent calls; {:.0}s",
+            report.output.words.len(),
+            c.agree,
+            c.majority,
+            c.single,
+            c.adjudicated,
+            c.unresolved,
+            c.decisions,
+            c.accepted,
+            c.agent_calls,
+            started.elapsed().as_secs_f64()
+        );
+        if let Some(dir) = &self.dump_dir {
+            report.dump(dir)?;
+        }
+        if let Some(file) = &self.json {
+            std::fs::write(file, report.json()?)?;
+        }
+        Ok(report)
+    }
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -240,6 +378,11 @@ fn page(text: &str) -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<i32> {
+    if cli.agent.is_some() && !cli.precise && cli.review.is_none() && cli.ask.is_none() && !cli.chat
+    {
+        anyhow::bail!("-g needs -q, -a, -c or --precise");
+    }
+    let precise_cfg = PreciseCfg::from_cli(&cli);
     match cli.command {
         Some(Command::Reset { all, yes }) => {
             onboard::reset(all, yes)?;
@@ -386,6 +529,27 @@ async fn run(cli: Cli) -> Result<i32> {
         None => {}
     }
     let mut urls = cli.urls;
+    if let Some(cfg) = &precise_cfg
+        && urls.len() > 1
+    {
+        if cli.review.is_some() || cli.ask.is_some() || cli.chat {
+            anyhow::bail!("--precise with several links only prints transcripts (no -q, -a or -c)");
+        }
+        if cfg.json.is_some() {
+            anyhow::bail!("--json takes one link");
+        }
+        let mut failed = 0;
+        for url in &urls {
+            match cfg.run(url).await {
+                Ok(report) => print!("{}", report.render(!cli.no_timestamps)),
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("tx: {url}: {e:#}");
+                }
+            }
+        }
+        return Ok(i32::from(failed == urls.len()));
+    }
     if urls.len() > 1 {
         let Some(question) = cli.review else {
             anyhow::bail!("several links work with -q: tx <link> <link> -q");
@@ -459,17 +623,27 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         return Ok(0);
     };
-    let progress: ytdlp::Progress = Box::new(|m| eprintln!("tx: {m}"));
-    let (t, cache_path) = ytdlp::load(
-        &url,
-        cli.lang.as_deref(),
-        cli.whisper,
-        &cli.model,
-        cli.refresh,
-        &progress,
-    )
-    .await?;
-    let text = captions::render(&t, !cli.no_timestamps);
+    let (t, cache_path, text) = if let Some(cfg) = &precise_cfg {
+        let report = cfg.run(&url).await?;
+        (
+            report.transcript(true),
+            paths::cache_dir().join(format!("precise-{}.json", report.id)),
+            report.render(!cli.no_timestamps),
+        )
+    } else {
+        let progress: ytdlp::Progress = Box::new(|m| eprintln!("tx: {m}"));
+        let (t, cache_path) = ytdlp::load(
+            &url,
+            cli.lang.as_deref(),
+            cli.whisper,
+            &cli.model,
+            cli.refresh,
+            &progress,
+        )
+        .await?;
+        let text = captions::render(&t, !cli.no_timestamps);
+        (t, cache_path, text)
+    };
 
     if let Some(question) = cli.review {
         eprintln!("tx: transcript ready, reviewing with your agent…");
@@ -529,7 +703,13 @@ fn main() -> ExitCode {
     paths::restore_session_env();
     let result = tokio::runtime::Runtime::new()
         .map_err(anyhow::Error::from)
-        .and_then(|rt| rt.block_on(run(Cli::parse())));
+        .and_then(|rt| {
+            let matches = Cli::command().get_matches();
+            let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+            cli.model_given =
+                matches.value_source("model") != Some(clap::parser::ValueSource::DefaultValue);
+            rt.block_on(run(cli))
+        });
     match result {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {

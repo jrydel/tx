@@ -153,6 +153,7 @@ In this table, replace `URL` with a quoted video or episode link.
 | Save the transcript | `tx URL > transcript.txt` |
 | Fetch a fresh transcript | `tx URL -r` |
 | Transcribe audio locally instead of using captions | `tx URL -w -m base` |
+| Make the most accurate transcript (captions + local Parakeet, disagreements settled by your agent) | `tx URL --precise` |
 | See every option | `tx --help` |
 
 **Keep the URLs first.** `-q` takes an optional question; `-a` requires one. Choose one analysis mode per command: `-q`, `-a`, or `-c`; several links work with `-q`. Running `tx` with no URL starts optional onboarding on first use; it is not a video review.
@@ -196,6 +197,27 @@ This does not follow the channel or add those analyses to your daily brief. If y
 The table above is for link commands. Subcommands use `--agent codex` or `--agent claude`, without a model suffix: for example, `tx run --agent codex -j 3` or `tx channel @fireship --agent claude --top 5`. These use that agent's configured default model.
 
 **`-m` is different:** it selects the local Whisper transcription model, not the AI that analyzes the transcript. Choices: `tiny`, `base`, `small` (default), `medium`, `large-v3-turbo`.
+
+### Most accurate transcript: `--precise`
+
+```sh
+tx URL --precise                    # captions + Parakeet, your agent settles the disagreements
+tx URL --precise --speakers         # also label who speaks: "[02:10] S2: …"
+tx URL --precise --sources captions,parakeet,whisper -m large-v3-turbo
+tx URL --precise --no-adjudicate    # no agent: the Parakeet wording wherever the sources disagree
+tx URL --precise --json out.json --dump-dir out/
+```
+
+`--precise` makes several independent transcripts of the same audio and compares them word by word:
+
+1. **Sources.** YouTube captions with per-word timings (the manual English track when there is one, otherwise the auto-generated `en-orig`/`en` track; `--auto-captions` forces the auto track), and [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) running locally (about 13× real time on a laptop CPU, with punctuation and casing). `--sources` adds Whisper (`-m`, default large-v3-turbo here; about real time, so it stays opt-in) or drops one. Without captions, tx runs on what is left. The first Parakeet run downloads about 700 MB; `--speakers` downloads a 400 MB diarization model.
+2. **Agreement.** Words every source heard are kept as they are. For the rest: if only one source has words for a stretch, its words stand; if two of three sources agree, that wording stands.
+3. **Your agent decides what is left.** Remaining disagreements go to your agent (`-g codex`, `-g claude:haiku`, …; the same agent selection as `-q`) in batches with the surrounding words, the video title and a glossary. It may only choose between the candidates or spell a name or term as the glossary does (“clawed md” → `CLAUDE.md`); an answer that paraphrases, adds or drops words is rejected and the first source's wording is kept, marked `unresolved`. Only the disagreements are sent, not the transcript. With `--no-adjudicate`, or when no agent is installed, nothing is sent.
+4. **Glossary.** Names and terms from the video's title, description, chapter titles, channel and tags, plus `glossary.txt` in tx's data folder and `--glossary FILE` (one term per line). The glossary also prompts Whisper.
+
+The transcript prints like any other (`-T` omits timestamps); `-q`, `-a` and `-c` work on it. Each source's words are cached separately in the OS cache folder, so running again with another agent or without `--no-adjudicate` does not repeat Parakeet or Whisper; `-r` refreshes them.
+
+`--json FILE` writes every word with `start`, `end`, `conf` (when the source has one), `speaker` and `status` (`agree`, `majority`, `single`, `adjudicated` or `unresolved`), the agent's decisions (options by source, the chosen text, whether it was accepted) and counts. `--dump-dir DIR` writes one plain-text file per source, the combination before the agent (`<id>.combined-noadj.txt`), the final text (`<id>.final.txt`) and the JSON, for comparing against a reference. With several links, `--precise` prints one transcript after another (no `-q`, `-a`, `-c` or `--json`).
 
 ### Colors, caching, and waiting
 
