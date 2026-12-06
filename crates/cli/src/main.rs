@@ -100,6 +100,8 @@ enum SourceArg {
     Captions,
     Parakeet,
     Whisper,
+    /// Whisper only on the stretches the other sources disagree about
+    WhisperDiffer,
 }
 
 /// `--precise` settings, read from the command line before `run` takes it apart.
@@ -120,6 +122,7 @@ impl PreciseCfg {
             (SourceArg::Parakeet, precise::Source::Parakeet),
             (SourceArg::Captions, precise::Source::Captions),
             (SourceArg::Whisper, precise::Source::Whisper),
+            (SourceArg::WhisperDiffer, precise::Source::WhisperDiffer),
         ]
         .into_iter()
         .filter(|(arg, _)| cli.sources.contains(arg))
@@ -195,6 +198,12 @@ impl PreciseCfg {
             c.agent_calls,
             started.elapsed().as_secs_f64()
         );
+        if c.whisper_windows > 0 {
+            eprintln!(
+                "tx: whisper on the disagreements: {} windows, {:.0}s of audio, {:.0}s",
+                c.whisper_windows, c.whisper_audio_s, c.whisper_s
+            );
+        }
         if let Some(dir) = &self.dump_dir {
             report.dump(dir)?;
         }

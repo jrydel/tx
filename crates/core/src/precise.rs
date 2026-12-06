@@ -98,6 +98,14 @@ pub struct Counts {
     pub decisions: usize,
     pub accepted: usize,
     pub agent_calls: usize,
+    /// Windows re-transcribed by `whisper-differ`, seconds of audio in them, and seconds Whisper ran
+    /// (windows already in the cache cost nothing).
+    #[serde(default)]
+    pub whisper_windows: usize,
+    #[serde(default)]
+    pub whisper_audio_s: f64,
+    #[serde(default)]
+    pub whisper_s: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +117,20 @@ pub struct Output {
     pub counts: Counts,
     pub words: Vec<FinalWord>,
     pub decisions: Vec<Decision>,
+    /// Every call to the agent, with the full prompt and the raw reply, for traces.
+    pub agent_calls: Vec<AgentCall>,
+}
+
+/// One attempt to ask the agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentCall {
+    /// Instructions and items, as the agent got them.
+    pub prompt: String,
+    /// The agent's raw reply (empty when the call failed).
+    pub reply: String,
+    pub latency_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -712,6 +734,15 @@ pub fn items(c: &Combined) -> Vec<Item> {
         for (i, o) in p.options.iter().enumerate() {
             let k = keys(o);
             let label = c.labels.get(i).cloned().unwrap_or_default();
+            let confs: Vec<f32> = o.iter().filter_map(|w| w.conf).collect();
+            let label = if confs.is_empty() {
+                label
+            } else {
+                format!(
+                    "{label} (p={:.2})",
+                    confs.iter().sum::<f32>() / confs.len() as f32
+                )
+            };
             match options.iter_mut().find(|(ok, _, _)| *ok == k) {
                 Some((_, labels, _)) => labels.push(label),
                 None => options.push((
@@ -776,6 +807,7 @@ Rules:
 - Never paraphrase, summarize, reorder, correct grammar or style, or add or remove words beyond choosing between the options or spelling a term. Do not write a word that no option and no glossary term contains.
 - Keep the casing and punctuation of the option you choose.
 - "(nothing)" means that transcriber heard no words there. To choose it, answer with an empty string.
+- A transcriber's p, when shown, is its mean token probability for those words: a low p means it was unsure.
 - Answer with ONLY a JSON object mapping every item id to the text of the stretch, for example {"12": "Claude Code", "13": ""}. No other text and no code fences."#;
 
 fn prompt_body(title: &str, glossary: &Glossary, rendered: &[String]) -> String {
@@ -982,17 +1014,17 @@ pub struct AgentCmd {
 
 /// Ask the agent about every pending disagreement, `BATCH_ITEMS` per call, `PARALLEL_CALLS` calls at once.
 /// A failed or unparseable call is tried once more; what stays unanswered falls back. Returns the answers
-/// by id and the number of agent calls made.
+/// by id and a record of every attempt.
 pub async fn adjudicate(
     c: &Combined,
     glossary: &Glossary,
     title: &str,
     agent: &AgentCmd,
     progress: &Progress,
-) -> (HashMap<usize, String>, usize) {
+) -> (HashMap<usize, String>, Vec<AgentCall>) {
     let items = items(c);
     if items.is_empty() {
-        return (HashMap::new(), 0);
+        return (HashMap::new(), Vec::new());
     }
     let rendered: Vec<String> = items.iter().map(render_item).collect();
     let ranges = batch_ranges(&rendered, BATCH_ITEMS, BATCH_CHARS);
@@ -1003,38 +1035,151 @@ pub async fn adjudicate(
         agent.label,
         if total == 1 { "" } else { "s" }
     ));
-    let results: Vec<(HashMap<usize, String>, usize)> =
+    let results: Vec<(HashMap<usize, String>, Vec<AgentCall>)> =
         stream::iter(ranges.into_iter().enumerate())
             .map(|(n, range)| {
                 let body = prompt_body(title, glossary, &rendered[range]);
                 async move {
-                    let mut calls = 0;
+                    let prompt = format!("{INSTRUCTIONS}\n\n{body}");
+                    let mut log = Vec::new();
                     for _ in 0..2 {
-                        calls += 1;
-                        match agent::ask_stream(INSTRUCTIONS, &body, agent.command.clone(), |_| {})
-                            .await
-                        {
+                        let started = std::time::Instant::now();
+                        let result =
+                            agent::ask_stream(INSTRUCTIONS, &body, agent.command.clone(), |_| {})
+                                .await;
+                        let latency_s = started.elapsed().as_secs_f64();
+                        match result {
                             Ok(reply) => {
                                 let answers = parse_answers(&reply);
+                                log.push(AgentCall {
+                                    prompt: prompt.clone(),
+                                    reply,
+                                    latency_s,
+                                    error: None,
+                                });
                                 if !answers.is_empty() {
                                     progress(&format!("agent call {}/{total} done", n + 1));
-                                    return (answers, calls);
+                                    return (answers, log);
                                 }
                                 progress(&format!("agent call {}/{total}: no JSON answer", n + 1));
                             }
                             Err(e) => {
-                                progress(&format!("agent call {}/{total} failed: {e:#}", n + 1))
+                                progress(&format!("agent call {}/{total} failed: {e:#}", n + 1));
+                                log.push(AgentCall {
+                                    prompt: prompt.clone(),
+                                    reply: String::new(),
+                                    latency_s,
+                                    error: Some(format!("{e:#}")),
+                                });
                             }
                         }
                     }
-                    (HashMap::new(), calls)
+                    (HashMap::new(), log)
                 }
             })
             .buffer_unordered(PARALLEL_CALLS)
             .collect()
             .await;
-    let calls = results.iter().map(|r| r.1).sum();
-    (results.into_iter().flat_map(|r| r.0).collect(), calls)
+    let mut answers = HashMap::new();
+    let mut calls = Vec::new();
+    for (a, log) in results {
+        answers.extend(a);
+        calls.extend(log);
+    }
+    (answers, calls)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Whisper as a vote on the disagreements only
+// ---------------------------------------------------------------------------------------------
+
+/// Disagreements closer than this share one Whisper window (a call costs about as much as the audio in it, so
+/// fewer, fuller windows are much cheaper).
+const WINDOW_MERGE_GAP: f64 = 6.0;
+/// A merged window never spans more than this much of disagreements (Whisper works in 30 s pieces).
+const WINDOW_MAX_CORE: f64 = 25.0;
+/// Audio added on each side of the disagreements, and the shortest window (Whisper does badly on tiny
+/// clips).
+const WINDOW_PAD: f64 = 1.5;
+const WINDOW_MIN: f64 = 4.0;
+/// Whisper's word times are rough: a word counts as inside a disagreement when its midpoint is within
+/// this many seconds of the span.
+const MIDPOINT_SLACK: f64 = 0.15;
+
+/// A stretch of audio handed to Whisper.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Window {
+    pub start: f64,
+    pub end: f64,
+}
+
+/// Windows covering the disagreement `spans` (start, end seconds): spans closer than `WINDOW_MERGE_GAP`
+/// merge (up to `WINDOW_MAX_CORE`), each is padded by `WINDOW_PAD` on both sides, widened to at least
+/// `WINDOW_MIN`, and kept within `0..=limit`.
+pub fn plan_windows(spans: &[(f64, f64)], limit: f64) -> Vec<Window> {
+    let mut spans = spans.to_vec();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cores: Vec<(f64, f64)> = Vec::new();
+    for (s, e) in spans {
+        match cores.last_mut() {
+            Some(last)
+                if s - last.1 < WINDOW_MERGE_GAP && e.max(last.1) - last.0 <= WINDOW_MAX_CORE =>
+            {
+                last.1 = last.1.max(e);
+            }
+            _ => cores.push((s, e)),
+        }
+    }
+    cores
+        .into_iter()
+        .map(|(s, e)| {
+            let (mut a, mut b) = (s - WINDOW_PAD, e + WINDOW_PAD);
+            if b - a < WINDOW_MIN {
+                let extra = (WINDOW_MIN - (b - a)) / 2.0;
+                (a, b) = (a - extra, b + extra);
+            }
+            if a < 0.0 {
+                (a, b) = (0.0, b - a);
+            }
+            if limit > 0.0 && b > limit {
+                (a, b) = ((a - (b - limit)).max(0.0), limit);
+            }
+            Window { start: a, end: b }
+        })
+        .collect()
+}
+
+/// The words whose midpoint lies inside `start..end` (with `MIDPOINT_SLACK` on both sides).
+pub fn words_in_span(words: &[Word], start: f64, end: f64) -> Vec<Word> {
+    words
+        .iter()
+        .filter(|w| {
+            let mid = (w.start + w.end) / 2.0;
+            mid >= start - MIDPOINT_SLACK && mid <= end + MIDPOINT_SLACK
+        })
+        .cloned()
+        .collect()
+}
+
+/// `c` with one more source, `label`, whose words for pending disagreement `id` are `extra[id]` (none:
+/// the source heard nothing there). The fixed rules run again over the enlarged options: what two of
+/// three now agree on is settled, the rest stays pending under fresh ids.
+pub fn with_option(c: &Combined, label: &str, extra: &HashMap<usize, Vec<Word>>) -> Combined {
+    let mut slots = Vec::new();
+    let mut next_id = 1;
+    for slot in &c.slots {
+        match slot {
+            Slot::Done(ws) => slots.push(Slot::Done(ws.clone())),
+            Slot::Pending(p) => {
+                let mut options = p.options.clone();
+                options.push(extra.get(&p.id).cloned().unwrap_or_default());
+                resolve(options, true, &mut slots, &mut next_id);
+            }
+        }
+    }
+    let mut labels = c.labels.clone();
+    labels.push(label.to_string());
+    Combined { labels, slots }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1100,6 +1245,8 @@ pub enum Source {
     Captions,
     Parakeet,
     Whisper,
+    /// Whisper on short windows around the disagreements of the other sources, as a third vote.
+    WhisperDiffer,
 }
 
 #[derive(Debug, Clone)]
@@ -1243,6 +1390,126 @@ async fn caption_hypothesis(
     Ok(None)
 }
 
+#[derive(Debug, Clone, Default)]
+struct WhisperStats {
+    windows: usize,
+    audio_s: f64,
+    secs: f64,
+}
+
+/// Whisper over `win`, times offset to the whole recording.
+async fn whisper_window(
+    samples: Arc<Vec<f32>>,
+    win: &Window,
+    lang: &str,
+    model: &str,
+    prompt: Option<&str>,
+) -> Result<Vec<Word>> {
+    let rate = f64::from(audio::SAMPLE_RATE);
+    let from = ((win.start * rate) as usize).min(samples.len());
+    let to = ((win.end * rate).ceil() as usize).min(samples.len());
+    if to - from < audio::SAMPLE_RATE as usize / 5 {
+        return Ok(Vec::new());
+    }
+    let quiet: Progress = Box::new(|_| {});
+    let mut words = whisper::transcribe_words(
+        Arc::new(samples[from..to].to_vec()),
+        Some(lang),
+        model,
+        prompt,
+        &quiet,
+    )
+    .await?;
+    let offset = from as f64 / rate;
+    for w in &mut words {
+        w.start += offset;
+        w.end += offset;
+    }
+    Ok(words)
+}
+
+/// Run Whisper over the stretches the other sources disagree about and add what it heard as one more
+/// option of each disagreement. Windows are cached one by one. `None`: nothing to settle.
+#[allow(clippy::too_many_arguments)]
+async fn whisper_differ(
+    o: &Options,
+    c: &Combined,
+    limit: f64,
+    lang: &str,
+    scope: &str,
+    glossary: &Glossary,
+    audio: &mut LazyAudio<'_>,
+    progress: &Progress,
+) -> Result<Option<(Combined, Hypothesis, WhisperStats)>> {
+    let pending: Vec<&Pending> = c.pending().collect();
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let spans: Vec<(f64, f64)> = pending.iter().map(|p| (p.start, p.end)).collect();
+    let windows = plan_windows(&spans, limit);
+    let prompt = glossary.whisper_prompt();
+    let prompt_hash = sha(prompt.as_deref().unwrap_or_default());
+    let mut stats = WhisperStats::default();
+    let mut heard: Vec<Vec<Word>> = Vec::with_capacity(windows.len());
+    for (n, win) in windows.iter().enumerate() {
+        let key = format!(
+            "whisper-window|{}|{lang}|{prompt_hash}|{}|{}",
+            o.whisper_model,
+            (win.start * 1000.0).round() as i64,
+            (win.end * 1000.0).round() as i64
+        );
+        let path = cache_file(scope, &key);
+        stats.windows += 1;
+        stats.audio_s += win.end - win.start;
+        let words = match read_cache::<Vec<Word>>(&path, o.refresh).await {
+            Some(w) => w,
+            None => {
+                if n % 10 == 0 {
+                    progress(&format!(
+                        "whisper {} on the disagreements: window {}/{} at {}",
+                        o.whisper_model,
+                        n + 1,
+                        windows.len(),
+                        fmt_time(win.start)
+                    ));
+                }
+                let samples = audio.get(progress).await?;
+                let started = std::time::Instant::now();
+                let words =
+                    whisper_window(samples, win, lang, &o.whisper_model, prompt.as_deref()).await?;
+                stats.secs += started.elapsed().as_secs_f64();
+                write_cache(&path, &words).await?;
+                words
+            }
+        };
+        heard.push(words);
+    }
+    let mut extra: HashMap<usize, Vec<Word>> = HashMap::new();
+    let mut kept: Vec<Word> = Vec::new();
+    for p in &pending {
+        let mid = (p.start + p.end) / 2.0;
+        let window = windows
+            .iter()
+            .position(|w| w.start <= p.start && p.end <= w.end)
+            .or_else(|| windows.iter().position(|w| w.start <= mid && mid <= w.end));
+        if let Some(i) = window {
+            let words = words_in_span(&heard[i], p.start, p.end);
+            kept.extend(words.iter().cloned());
+            extra.insert(p.id, words);
+        }
+    }
+    kept.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let label = short_label("whisper");
+    Ok(Some((
+        with_option(c, &label, &extra),
+        Hypothesis {
+            source: format!("whisper {} (differ windows)", o.whisper_model),
+            words: kept,
+        },
+        stats,
+    )))
+}
+
 /// Make the precise transcript of `o.url`.
 pub async fn run(o: &Options, progress: &Progress) -> Result<Report> {
     let (info, item) = ytdlp::info(&o.url, progress).await?;
@@ -1346,11 +1613,34 @@ pub async fn run(o: &Options, progress: &Progress) -> Result<Report> {
         hyps.len(),
         hyps.iter().map(|h| h.words.len()).sum::<usize>()
     ));
-    let combined = combine(&hyps);
+    let mut combined = combine(&hyps);
+    let mut whisper_stats = WhisperStats::default();
+    if wants(Source::WhisperDiffer) && !wants(Source::Whisper) {
+        let limit = hyps
+            .iter()
+            .filter_map(|h| h.words.last())
+            .map(|w| w.end)
+            .fold(0.0, f64::max)
+            + 1.0;
+        let lang = o
+            .lang
+            .clone()
+            .or_else(|| info["language"].as_str().map(String::from))
+            .unwrap_or_else(|| "en".into());
+        if let Some((c, heard, stats)) = whisper_differ(
+            o, &combined, limit, &lang, &scope, &glossary, &mut audio, progress,
+        )
+        .await?
+        {
+            combined = c;
+            hyps.push(heard);
+            whisper_stats = stats;
+        }
+    }
     let (noadj, _) = finish(&combined, &HashMap::new(), &glossary);
-    let (answers, agent_calls) = match &o.agent {
+    let (answers, calls) = match &o.agent {
         Some(agent) => adjudicate(&combined, &glossary, &title, agent, progress).await,
-        None => (HashMap::new(), 0),
+        None => (HashMap::new(), Vec::new()),
     };
     let (mut words, decisions) = finish(&combined, &answers, &glossary);
 
@@ -1366,7 +1656,10 @@ pub async fn run(o: &Options, progress: &Progress) -> Result<Report> {
     let mut counts = Counts {
         decisions: decisions.len(),
         accepted: decisions.iter().filter(|d| d.accepted).count(),
-        agent_calls,
+        agent_calls: calls.len(),
+        whisper_windows: whisper_stats.windows,
+        whisper_audio_s: whisper_stats.audio_s,
+        whisper_s: whisper_stats.secs,
         ..Counts::default()
     };
     for w in &words {
@@ -1413,6 +1706,7 @@ pub async fn run(o: &Options, progress: &Progress) -> Result<Report> {
             counts,
             words,
             decisions,
+            agent_calls: calls,
         },
         source_line,
     })
@@ -1976,6 +2270,7 @@ mod tests {
                 counts: Counts::default(),
                 words,
                 decisions: vec![],
+                agent_calls: vec![],
             },
         };
         let text = report.render(true);
@@ -1989,5 +2284,122 @@ mod tests {
     fn slugs_name_dump_files() {
         assert_eq!(slug("captions en-orig (auto)"), "captions-en-orig-auto");
         assert_eq!(slug("parakeet-tdt-0.6b-v3"), "parakeet-tdt-0-6b-v3");
+    }
+
+    #[test]
+    fn windows_merge_close_disagreements_and_pad() {
+        // 10-10.4 and 11.5-12 are 1.1 s apart: one window; 40-40.2 is far away: its own, widened to 4 s.
+        let spans = [(40.0, 40.2), (10.0, 10.4), (11.5, 12.0)];
+        let wins = plan_windows(&spans, 100.0);
+        assert_eq!(wins.len(), 2);
+        assert_eq!(
+            wins[0],
+            Window {
+                start: 8.5,
+                end: 13.5
+            }
+        );
+        let (a, b) = (wins[1].start, wins[1].end);
+        assert!(
+            (b - a - 4.0).abs() < 1e-9 && a < 40.0 && b > 40.2,
+            "{a}..{b}"
+        );
+    }
+
+    #[test]
+    fn windows_stay_inside_the_recording_and_do_not_chain_forever() {
+        let wins = plan_windows(&[(0.2, 0.5)], 60.0);
+        assert_eq!(
+            wins,
+            vec![Window {
+                start: 0.0,
+                end: 4.0
+            }]
+        );
+        let wins = plan_windows(&[(59.0, 59.5)], 60.0);
+        assert_eq!(
+            wins,
+            vec![Window {
+                start: 56.0,
+                end: 60.0
+            }]
+        );
+        // A chain of disagreements a second apart is cut into windows of at most 25 s of disagreements.
+        let chain: Vec<(f64, f64)> = (0..60)
+            .map(|i| (f64::from(i) * 1.4, f64::from(i) * 1.4 + 0.4))
+            .collect();
+        let wins = plan_windows(&chain, 200.0);
+        assert!(wins.len() >= 4);
+        assert!(
+            wins.iter()
+                .all(|w| w.end - w.start <= 25.0 + 2.0 * WINDOW_PAD + 1e-9)
+        );
+    }
+
+    #[test]
+    fn only_words_whose_midpoint_is_in_the_span_are_kept() {
+        let words = vec![
+            w("before", 9.0),
+            w("in", 10.0),
+            w("edge", 10.55),
+            w("late", 11.0),
+        ];
+        // Span 10.0-10.5: "in" (mid 10.2) and "edge" (mid 10.75, within the slack of 10.5? no: 0.25 off).
+        let got: Vec<_> = words_in_span(&words, 10.0, 10.5)
+            .into_iter()
+            .map(|w| w.text)
+            .collect();
+        assert_eq!(got, ["in"]);
+        // A word straddling the start whose midpoint is just outside still counts within the slack.
+        let words = vec![Word {
+            text: "x".into(),
+            start: 9.7,
+            end: 10.1,
+            conf: Some(0.9),
+        }];
+        assert_eq!(words_in_span(&words, 10.0, 10.5).len(), 1);
+    }
+
+    #[test]
+    fn a_third_vote_settles_two_of_three_and_leaves_the_rest_pending() {
+        let a = Hypothesis {
+            source: "parakeet".into(),
+            words: ws("we use clawed md daily and gonna ship", 0.0),
+        };
+        let b = Hypothesis {
+            source: "captions".into(),
+            words: ws("we use Claude MD daily and going to ship", 0.0),
+        };
+        let c = combine(&[a, b]);
+        let ids: Vec<usize> = c.pending().map(|p| p.id).collect();
+        assert_eq!(
+            ids.len(),
+            2,
+            "{:?}",
+            c.slots.iter().map(texts).collect::<Vec<_>>()
+        );
+        let first = c.pending().next().unwrap().start;
+        let mut extra = HashMap::new();
+        // Whisper sides with captions on the first disagreement and says something else on the second.
+        extra.insert(ids[0], ws("Claude", first));
+        extra.insert(ids[1], ws("gone to", 3.0));
+        let d = with_option(&c, "whisper", &extra);
+        assert_eq!(d.labels, ["parakeet", "captions", "whisper"]);
+        let left: Vec<&Pending> = d.pending().collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, 1);
+        assert_eq!(left[0].options.len(), 3);
+        let text: Vec<String> = d.slots.iter().map(texts).collect();
+        assert!(text.iter().any(|t| t == "Claude"), "{text:?}");
+    }
+
+    #[test]
+    fn a_silent_third_vote_changes_nothing() {
+        let a = hyp("parakeet", "one two three");
+        let b = hyp("captions", "one too three");
+        let c = combine(&[a, b]);
+        let d = with_option(&c, "whisper", &HashMap::new());
+        assert_eq!(d.pending().count(), 1);
+        assert_eq!(d.pending().next().unwrap().options.len(), 3);
     }
 }
