@@ -214,33 +214,74 @@ pub fn codex_home() -> Result<PathBuf> {
     }
 }
 
+/// What `tx setup --json` reports.
+#[derive(serde::Serialize)]
+struct Setup {
+    target: &'static str,
+    /// tx's absolute path, as registered for `tx mcp`.
+    command: String,
+    /// How tx was registered: `claude mcp add`, an edited config file, or the Codex plugin that
+    /// already brings it (nothing changed).
+    via: &'static str,
+    /// The config file tx was added to; none when `claude mcp add` or the plugin did it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<PathBuf>,
+    /// The installed screen-videos skill; none for Claude Desktop and the Codex plugin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skill: Option<PathBuf>,
+    /// Whether the app must be restarted (or a new session started) to load tx.
+    restart_required: bool,
+}
+
 /// Register `tx mcp` (by absolute path, so desktop apps with a minimal PATH find it) and install
-/// the screening skill, so the agent can use tx in normal conversations.
-pub fn setup(target: Target) -> Result<()> {
+/// the screening skill, so the agent can use tx in normal conversations. With `json`, stdout
+/// holds only the JSON result: what the agent's own command prints goes to stderr.
+pub fn setup(target: Target, json: bool) -> Result<()> {
     let tx = exe()?.display().to_string();
-    match target {
+    let target_name: &'static str = match target {
+        Target::ClaudeCode => "claude-code",
+        Target::Codex => "codex",
+        Target::ClaudeDesktop => "claude-desktop",
+    };
+    let result = match target {
         Target::ClaudeCode => {
             let program = paths::which("claude").context(
                 "Claude Code (claude) is not installed; get it at https://claude.com/claude-code",
             )?;
             let _ = Command::new(&program)
                 .args(["mcp", "remove", "--scope", "user", "tx"])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            let ok = Command::new(&program)
-                .args(["mcp", "add", "--scope", "user", "tx", "--", &tx, "mcp"])
-                .status()?
-                .success();
+            let mut add = Command::new(&program);
+            add.args(["mcp", "add", "--scope", "user", "tx", "--", &tx, "mcp"]);
+            let ok = if json {
+                // Its chatter must not reach stdout.
+                let out = add.stdin(Stdio::null()).output()?;
+                let _ = std::io::stderr().write_all(&out.stdout);
+                let _ = std::io::stderr().write_all(&out.stderr);
+                out.status.success()
+            } else {
+                add.status()?.success()
+            };
             if !ok {
                 bail!("claude mcp add failed");
             }
             let home = dirs::home_dir().context("no home dir")?.join(".claude");
-            println!(
-                "Installed the screen-videos skill: {}",
-                install_skill(&home)?.display()
-            );
-            println!("Done: tx is available in Claude Code.");
+            let skill = install_skill(&home)?;
+            if !json {
+                println!("Installed the screen-videos skill: {}", skill.display());
+                println!("Done: tx is available in Claude Code.");
+            }
+            Setup {
+                target: target_name,
+                command: tx,
+                via: "claude mcp add",
+                config: None,
+                skill: Some(skill),
+                restart_required: false,
+            }
         }
         Target::Codex => {
             // Edit config.toml directly: the Codex app reads it too, and many app users don't
@@ -259,6 +300,16 @@ pub fn setup(target: Target) -> Result<()> {
                 .and_then(|t| t.get("enabled"))
                 .and_then(|e| e.as_bool());
             if plugin == Some(true) {
+                if json {
+                    return crate::output::json(&Setup {
+                        target: target_name,
+                        command: tx,
+                        via: "plugin",
+                        config: None,
+                        skill: None,
+                        restart_required: false,
+                    });
+                }
                 println!("tx is already in Codex through its plugin; nothing to add.");
                 return Ok(());
             }
@@ -273,12 +324,22 @@ pub fn setup(target: Target) -> Result<()> {
             config["mcp_servers"]["tx"] = toml_edit::Item::Table(server);
             std::fs::create_dir_all(&home)?;
             std::fs::write(&path, config.to_string())?;
-            println!("Added tx to {}.", path.display());
-            println!(
-                "Installed the screen-videos skill: {}",
-                install_skill(&home)?.display()
-            );
-            println!("Done: restart the Codex app (or start a new codex session) to load tx.");
+            if !json {
+                println!("Added tx to {}.", path.display());
+            }
+            let skill = install_skill(&home)?;
+            if !json {
+                println!("Installed the screen-videos skill: {}", skill.display());
+                println!("Done: restart the Codex app (or start a new codex session) to load tx.");
+            }
+            Setup {
+                target: target_name,
+                command: tx,
+                via: "config file",
+                config: Some(path),
+                skill: Some(skill),
+                restart_required: true,
+            }
         }
         Target::ClaudeDesktop => {
             let path =
@@ -292,11 +353,24 @@ pub fn setup(target: Target) -> Result<()> {
             std::fs::create_dir_all(path.parent().unwrap())?;
             std::fs::File::create(&path)?
                 .write_all(serde_json::to_string_pretty(&config)?.as_bytes())?;
-            println!(
-                "Added tx to {}. Restart Claude Desktop to load it.",
-                path.display()
-            );
+            if !json {
+                println!(
+                    "Added tx to {}. Restart Claude Desktop to load it.",
+                    path.display()
+                );
+            }
+            Setup {
+                target: target_name,
+                command: tx,
+                via: "config file",
+                config: Some(path),
+                skill: None,
+                restart_required: true,
+            }
         }
+    };
+    if json {
+        crate::output::json(&result)?;
     }
     Ok(())
 }

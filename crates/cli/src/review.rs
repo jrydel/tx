@@ -88,7 +88,7 @@ fn timestamp(value: &str, duration: Option<f64>) -> Result<u64> {
     Ok(total)
 }
 
-fn parse(answer: &str, duration: Option<f64>) -> Result<AgentAnalysis> {
+pub(crate) fn parse(answer: &str, duration: Option<f64>) -> Result<AgentAnalysis> {
     let answer = answer.trim();
     let json = if let Some(body) = answer
         .strip_prefix("```json")

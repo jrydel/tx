@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use serde_json::json;
 use std::io::{IsTerminal, Write};
 use std::process::{ExitCode, Stdio};
 use tx_core::{agent, captions, db, paths, precise, report, ytdlp};
@@ -14,9 +15,11 @@ mod library;
 mod live;
 mod mcp;
 mod onboard;
+mod output;
 mod pipeline;
 mod review;
 mod schedule;
+mod screening;
 mod terminal;
 mod terminal_links;
 
@@ -31,6 +34,9 @@ mod terminal_links;
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
+    /// Emit one JSON value on stdout; diagnostics stay on stderr
+    #[arg(long, global = true)]
+    json: bool,
     /// Video URLs (YouTube, X, Vimeo, TikTok, …); several at once work with -q
     urls: Vec<String>,
     /// Stream a free-form answer from the selected or detected agent
@@ -81,7 +87,7 @@ struct Cli {
     glossary: Option<std::path::PathBuf>,
     /// Write the words with timings, agreement status and the agent's decisions here (--precise)
     #[arg(long, value_name = "FILE", requires = "precise")]
-    json: Option<std::path::PathBuf>,
+    json_file: Option<std::path::PathBuf>,
     /// Write each source's text, the combined text before and after the agent, and the JSON here (--precise)
     #[arg(long, value_name = "DIR", requires = "precise")]
     dump_dir: Option<std::path::PathBuf>,
@@ -147,7 +153,7 @@ impl PreciseCfg {
             },
             adjudicate: !cli.no_adjudicate,
             selection: cli.agent.clone(),
-            json: cli.json.clone(),
+            json: cli.json_file.clone(),
             dump_dir: cli.dump_dir.clone(),
         })
     }
@@ -226,6 +232,8 @@ enum ReviewColor {
 enum Command {
     #[command(flatten)]
     Library(library::Command),
+    #[command(flatten)]
+    Screening(screening::Command),
     /// Set tx up step by step: your AI apps, what you want to learn, what to follow, a daily brief
     Onboard,
     /// Start over as a new user: forget your profile and what you follow, turn off the daily brief
@@ -394,15 +402,28 @@ async fn run(cli: Cli) -> Result<i32> {
     {
         anyhow::bail!("-g needs -q, -a, -c or --precise");
     }
+    let json = cli.json;
+    if json && cli.chat {
+        anyhow::bail!(
+            "interactive chat needs a terminal; use -a QUESTION --json for a single answer"
+        );
+    }
     let precise_cfg = PreciseCfg::from_cli(&cli);
     match cli.command {
-        Some(Command::Library(command)) => return library::run(command).await,
+        Some(Command::Library(command)) => return library::run(command, json).await,
+        Some(Command::Screening(command)) => return screening::run(command, json).await,
         Some(Command::Reset { all, yes }) => {
-            onboard::reset(all, yes)?;
+            onboard::reset(all, yes, json)?;
             return Ok(0);
         }
         Some(Command::Onboard) => {
-            onboard::run().await?;
+            if json {
+                let state =
+                    guide::onboarding(&std::sync::Mutex::new(db::connect()?), &json!({}), true)?;
+                output::json(&state["structuredContent"])?;
+            } else {
+                onboard::run().await?;
+            }
             return Ok(0);
         }
         Some(Command::Mcp { data_dir }) => {
@@ -440,7 +461,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 Ok(None) => {}
                 Err(e) => eprintln!("tx: couldn't refresh your profile from your sessions: {e:#}"),
             }
-            return pipeline::screen(agent, usize::from(jobs)).await;
+            return pipeline::screen(agent, usize::from(jobs), json).await;
         }
         Some(Command::Channel {
             channel,
@@ -452,8 +473,8 @@ async fn run(cli: Cli) -> Result<i32> {
                 Some(a) => a,
                 None => agents::Agent::detect()?,
             };
-            pipeline::channel(&channel, usize::from(top), agent, usize::from(jobs)).await?;
-            return Ok(0);
+            return pipeline::channel(&channel, usize::from(top), agent, usize::from(jobs), json)
+                .await;
         }
         Some(Command::Learn {
             agent,
@@ -464,9 +485,9 @@ async fn run(cli: Cli) -> Result<i32> {
             yes,
         }) => {
             if show {
-                learn::show()?;
+                learn::show(json)?;
             } else if off {
-                learn::off()?;
+                learn::off(json)?;
             } else {
                 let options = learn::Options {
                     agent,
@@ -474,12 +495,12 @@ async fn run(cli: Cli) -> Result<i32> {
                     dry_run,
                     yes,
                 };
-                learn::run(&onboard::theme(), options).await?;
+                learn::run(&onboard::theme(), options, json).await?;
             }
             return Ok(0);
         }
         Some(Command::Setup { target }) => {
-            agents::setup(target)?;
+            agents::setup(target, json)?;
             return Ok(0);
         }
         Some(Command::Schedule {
@@ -491,6 +512,10 @@ async fn run(cli: Cli) -> Result<i32> {
         }) => {
             if status {
                 let s = schedule::status()?;
+                if json {
+                    output::json(&json!({"scheduled":schedule::scheduled(),"status":s}))?;
+                    return Ok(0);
+                }
                 println!(
                     "{}",
                     if s.is_empty() {
@@ -501,7 +526,11 @@ async fn run(cli: Cli) -> Result<i32> {
                 );
             } else if off {
                 schedule::uninstall()?;
-                println!("tx run is no longer scheduled.");
+                if json {
+                    output::json(&json!({"scheduled":false}))?;
+                } else {
+                    println!("tx run is no longer scheduled.");
+                }
             } else {
                 let agent = match agent {
                     Some(a) => a,
@@ -511,9 +540,13 @@ async fn run(cli: Cli) -> Result<i32> {
                     agent,
                     schedule::When::parse(at.as_deref(), every.as_deref())?,
                 )?;
-                println!(
-                    "tx run --agent {agent:?} scheduled {when}. Check with `tx schedule --status`."
-                );
+                if json {
+                    output::json(&json!({"scheduled":true,"agent":agent.program(),"when":when}))?;
+                } else {
+                    println!(
+                        "tx run --agent {agent:?} scheduled {when}. Check with `tx schedule --status`."
+                    );
+                }
             }
             return Ok(0);
         }
@@ -529,6 +562,10 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             let d = report::write_digest(&conn)?;
             notify_digest(&d);
+            if json {
+                output::json(&d)?;
+                return Ok(0);
+            }
             match &d.path {
                 Some(p) => println!("{}\n(saved to {})", d.markdown, p.display()),
                 None => println!("{}", d.markdown),
@@ -549,17 +586,37 @@ async fn run(cli: Cli) -> Result<i32> {
             anyhow::bail!("--precise with several links only prints transcripts (no -q, -a or -c)");
         }
         if cfg.json.is_some() {
-            anyhow::bail!("--json takes one link");
+            anyhow::bail!("--json-file takes one link");
         }
         let mut failed = 0;
-        for url in &urls {
+        // Word-level reports can be large. Release each one before fetching the next.
+        let mut out = std::io::stdout();
+        if json {
+            out.write_all(b"[")?;
+        }
+        for (index, url) in urls.iter().enumerate() {
+            if json && index > 0 {
+                out.write_all(b",")?;
+            }
             match cfg.run(url).await {
+                Ok(report) if json => serde_json::to_writer(&mut out, &report.output)?,
                 Ok(report) => print!("{}", report.render(!cli.no_timestamps)),
                 Err(e) => {
                     failed += 1;
-                    eprintln!("tx: {url}: {e:#}");
+                    if json {
+                        serde_json::to_writer(
+                            &mut out,
+                            &json!({"url":url,"error":format!("{e:#}")}),
+                        )?;
+                    } else {
+                        eprintln!("tx: {url}: {e:#}");
+                    }
                 }
             }
+        }
+        if json {
+            writeln!(out, "]")?;
+            return Ok(i32::from(failed > 0));
         }
         return Ok(i32::from(failed == urls.len()));
     }
@@ -610,19 +667,35 @@ async fn run(cli: Cli) -> Result<i32> {
         };
         let results = pipeline::run_jobs(jobs, batch, i64::from(worth)).await;
         let mut failed = 0;
+        let mut reviews = Vec::new();
         for (url, r) in urls.iter().zip(results) {
             match r {
+                Ok(Some((t, a))) if json => {
+                    reviews.push(json!({"url":url,"title":t.title,"analysis":a}))
+                }
                 Ok(Some((t, a))) => print_review(&t, &a, cli.color)?,
                 Ok(None) => {}
                 Err(e) => {
                     failed += 1;
-                    eprintln!("tx: {url}: {e:#}");
+                    if json {
+                        reviews.push(json!({"url":url,"error":format!("{e:#}")}));
+                    } else {
+                        eprintln!("tx: {url}: {e:#}");
+                    }
                 }
             }
+        }
+        if json {
+            output::json(&reviews)?;
+            return Ok(i32::from(failed > 0));
         }
         return Ok(i32::from(failed == urls.len()));
     }
     let Some(url) = urls.pop() else {
+        if json {
+            screening::status(true)?;
+            return Ok(0);
+        }
         // A bare `tx` walks through setup until it's done, then shows where you stand.
         use std::io::IsTerminal;
         let needs_setup = guide::needs_setup(&std::sync::Mutex::new(db::connect()?))?;
@@ -638,6 +711,10 @@ async fn run(cli: Cli) -> Result<i32> {
     };
     let (t, text) = if let Some(cfg) = &precise_cfg {
         let report = cfg.run(&url).await?;
+        if json && cli.review.is_none() && cli.ask.is_none() {
+            output::json(&report.output)?;
+            return Ok(0);
+        }
         (report.transcript(true), report.render(!cli.no_timestamps))
     } else {
         let progress: ytdlp::Progress = Box::new(|m| eprintln!("tx: {m}"));
@@ -650,13 +727,17 @@ async fn run(cli: Cli) -> Result<i32> {
             &progress,
         )
         .await?;
+        if json && cli.review.is_none() && cli.ask.is_none() {
+            output::json(&t)?;
+            return Ok(0);
+        }
         let text = captions::render(&t, !cli.no_timestamps);
         (t, text)
     };
 
     if let Some(question) = cli.review {
         eprintln!("tx: transcript ready, reviewing with your agent…");
-        library::analyze(&t, &text, &question, cli.agent.as_ref(), cli.color).await?;
+        library::analyze(&t, &text, &question, cli.agent.as_ref(), cli.color, json).await?;
         return Ok(0);
     }
 
@@ -673,11 +754,18 @@ async fn run(cli: Cli) -> Result<i32> {
         let mut printed = false;
         let selected = agents::Selection::resolve(cli.agent.as_ref(), false)?;
         let answer = agent::ask_stream(&prompt, &text, selected, |piece| {
+            if json {
+                return;
+            }
             printed = true;
             let _ = out.write_all(piece.as_bytes());
             let _ = out.flush();
         })
         .await?;
+        if json {
+            output::json(&json!({"url":t.url,"answer":answer}))?;
+            return Ok(0);
+        }
         if !printed {
             print!("{answer}");
         }
@@ -707,19 +795,64 @@ async fn run(cli: Cli) -> Result<i32> {
 fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     paths::restore_session_env();
+    let command = Cli::command();
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let options = &mut args[..end];
+    // In precise mode, distinguish the original `--json FILE` export from the stdout flag.
+    if options.iter().any(|a| a == "--precise") {
+        for i in 1..options.len() {
+            if options[i] == "--json"
+                && options.get(i + 1).is_some_and(|arg| {
+                    let s = arg.to_string_lossy();
+                    !s.starts_with('-') && !s.contains("://")
+                })
+            {
+                options[i] = "--json-file".into();
+            } else if let Some(file) = options[i].to_str().and_then(|a| a.strip_prefix("--json=")) {
+                options[i] = format!("--json-file={file}").into();
+            }
+        }
+    }
+    // clap stops looking for subcommands after any top-level option in URL mode.
+    if options.get(1).is_some_and(|a| a == "--json")
+        && options
+            .get(2)
+            .and_then(|a| a.to_str())
+            .is_some_and(|s| command.find_subcommand(s).is_some())
+    {
+        options.swap(1, 2);
+    }
+    let json = options.iter().any(|a| a == "--json");
+    let parsed = command.try_get_matches_from(args).and_then(|matches| {
+        let mut cli = Cli::from_arg_matches(&matches)?;
+        cli.model_given =
+            matches.value_source("model") != Some(clap::parser::ValueSource::DefaultValue);
+        Ok(cli)
+    });
+    let cli = match parsed {
+        Ok(cli) => cli,
+        Err(e) if json => {
+            if e.use_stderr() {
+                output::error(&e.to_string());
+            } else {
+                let _ = output::json(&json!({"text":e.to_string()}));
+            }
+            return ExitCode::from(e.exit_code() as u8);
+        }
+        Err(e) => e.exit(),
+    };
     let result = tokio::runtime::Runtime::new()
         .map_err(anyhow::Error::from)
-        .and_then(|rt| {
-            let matches = Cli::command().get_matches();
-            let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-            cli.model_given =
-                matches.value_source("model") != Some(clap::parser::ValueSource::DefaultValue);
-            rt.block_on(run(cli))
-        });
+        .and_then(|rt| rt.block_on(run(cli)));
     match result {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
-            eprintln!("tx: {e:#}");
+            if json {
+                output::error(&format!("{e:#}"));
+            } else {
+                eprintln!("tx: {e:#}");
+            }
             ExitCode::FAILURE
         }
     }
