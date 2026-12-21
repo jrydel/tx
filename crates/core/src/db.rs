@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS channels (
     enabled    INTEGER NOT NULL DEFAULT 0,
     enabled_at TEXT,                       -- videos published before this are not auto-analyzed
     checked_at TEXT,
+    synced_at  TEXT,                       -- latest library scan; not the brief's polling cursor
     feed_url   TEXT,                       -- podcasts: the show's RSS feed
     image      TEXT,                       -- avatar or podcast artwork URL
     subtitle   TEXT                        -- @handle · 4.3M subscribers, or a podcast's author
@@ -34,13 +35,18 @@ CREATE TABLE IF NOT EXISTS videos (
     link        TEXT,                      -- podcasts: the episode's web page
     description TEXT,                      -- podcasts: show notes, to judge before transcribing
     transcript_url  TEXT,                  -- podcasts: transcript published in the feed
-    transcript_type TEXT
+    transcript_type TEXT,
+    views       INTEGER                    -- view count when last seen
 );
 CREATE INDEX IF NOT EXISTS videos_published ON videos(published DESC);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
 pub const MAX_ATTEMPTS: i64 = 3;
+
+/// The stand-in channel of links to anything but a YouTube channel's video; not one to follow,
+/// so `channels` leaves it out.
+pub const LINKS_CHANNEL: &str = "local:links";
 
 /// The engine's one connection. Lock only around synchronous work; never across an `.await`.
 pub type Db = std::sync::Mutex<Connection>;
@@ -105,10 +111,18 @@ pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
 }
 
-pub fn connect() -> Result<Connection> {
-    let conn = Connection::open(crate::paths::data_dir().join("tx.db"))?;
-    conn.busy_timeout(std::time::Duration::from_secs(30))?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn
+        .prepare(&format!(
+            "SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"
+        ))?
+        .exists([column])?)
+}
+
+/// Creates what's missing, in any order of concurrent starts: the core tables and their later
+/// columns, then the transcript library and the history.
+fn setup(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "foreign_keys", true)?;
     conn.execute_batch(SCHEMA)?;
     // Columns added after the first release of each table.
     for (table, column, kind) in [
@@ -117,21 +131,34 @@ pub fn connect() -> Result<Connection> {
         ("videos", "description", "TEXT"),
         ("videos", "transcript_url", "TEXT"),
         ("videos", "transcript_type", "TEXT"),
+        ("videos", "views", "INTEGER"),
         ("channels", "feed_url", "TEXT"),
         ("channels", "image", "TEXT"),
         ("channels", "subtitle", "TEXT"),
+        ("channels", "synced_at", "TEXT"),
     ] {
-        let exists = conn
-            .prepare(&format!(
-                "SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"
-            ))?
-            .exists([column])?;
-        if !exists {
-            conn.execute(
+        if !has_column(conn, table, column)? {
+            // Another tx starting at the same moment may add it first.
+            if let Err(e) = conn.execute(
                 &format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"),
                 [],
-            )?;
+            ) && !has_column(conn, table, column)?
+            {
+                return Err(e.into());
+            }
         }
+    }
+    crate::library::init(conn)?;
+    crate::history::init(conn)
+}
+
+pub fn connect() -> Result<Connection> {
+    let conn = Connection::open(crate::paths::data_dir().join("tx.db"))?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    setup(&conn)?;
+    if let Err(e) = crate::history::import_digests(&conn) {
+        log::warn!("importing earlier digests failed: {e:#}");
     }
     Ok(conn)
 }
@@ -252,7 +279,8 @@ pub fn profile(conn: &Connection) -> Result<String> {
     })
 }
 
-/// Store an analysis written by the user's own agent (MCP flow). False if the video is unknown.
+/// Store an analysis written by the user's own agent (MCP flow), as the video's latest and in its
+/// history (as `mcp`). False if the video is unknown.
 pub fn save_analysis(
     conn: &Connection,
     id: &str,
@@ -261,19 +289,17 @@ pub fn save_analysis(
     analysis: &str,
     duration: Option<f64>,
 ) -> Result<bool> {
-    let n = conn.execute(
-        "UPDATE videos SET status = 'done', relevance = ?1, verdict = ?2, analysis = ?3, \
-         duration = COALESCE(?4, duration), error = NULL, analyzed_at = ?5 WHERE id = ?6",
-        params![
-            relevance.clamp(0, 5),
+    crate::history::record(
+        conn,
+        id,
+        &crate::history::Entry {
+            relevance,
             verdict,
             analysis,
             duration,
-            now(),
-            id
-        ],
-    )?;
-    Ok(n == 1)
+            model: "mcp",
+        },
+    )
 }
 
 /// The agent couldn't analyze a video (no transcript, etc.); retried up to MAX_ATTEMPTS times.
@@ -450,12 +476,13 @@ pub fn week(conn: &Connection, days: i64, done_only: bool, limit: i64) -> Result
 pub fn channels(conn: &Connection) -> Result<Vec<Channel>> {
     let rows = conn
         .prepare(
-            "SELECT c.id, c.title, c.enabled, c.checked_at, \
+            "SELECT c.id, c.title, c.enabled, \
+             CASE WHEN c.synced_at > COALESCE(c.checked_at, '') THEN c.synced_at ELSE c.checked_at END, \
              (SELECT COUNT(*) FROM videos v WHERE v.channel_id = c.id AND v.status = 'done'), \
              c.feed_url IS NOT NULL, c.image, c.subtitle \
-             FROM channels c ORDER BY c.title COLLATE NOCASE",
+             FROM channels c WHERE c.id != ?1 ORDER BY c.title COLLATE NOCASE",
         )?
-        .query_map([], |r| {
+        .query_map([LINKS_CHANNEL], |r| {
             Ok(Channel {
                 id: r.get(0)?,
                 title: r.get(1)?,
@@ -473,6 +500,14 @@ pub fn channels(conn: &Connection) -> Result<Vec<Channel>> {
 
 #[cfg(test)]
 pub fn memory() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    setup(&conn).unwrap();
+    conn
+}
+
+/// Only the core tables, as a database from before the library and history looks.
+#[cfg(test)]
+pub(crate) fn memory_core() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(SCHEMA).unwrap();
     conn
@@ -590,6 +625,16 @@ mod tests {
             },
             7
         ));
+    }
+
+    #[test]
+    fn saved_links_are_not_a_channel_to_follow() {
+        let conn = memory();
+        upsert_channel(&conn, "UC1", "One").unwrap();
+        upsert_channel(&conn, LINKS_CHANNEL, "Saved links").unwrap();
+        let all = channels(&conn).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, "UC1");
     }
 
     #[test]

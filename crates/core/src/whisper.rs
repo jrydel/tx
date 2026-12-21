@@ -1,17 +1,17 @@
 //! Local transcription for videos without captions: yt-dlp fetches the audio, symphonia
-//! decodes it, whisper.cpp (compiled in via whisper-rs; Metal/Vulkan/CUDA when built with
+//! decodes it (see `audio`), whisper.cpp (compiled in via whisper-rs; Metal/Vulkan/CUDA when built with
 //! those features) transcribes it.
 
+use crate::audio::{self, SAMPLE_RATE};
 use crate::captions::{Seg, fmt_time};
 use crate::paths;
-use crate::ytdlp::{self, Progress};
-use anyhow::{Context, Result, anyhow, bail};
+use crate::words::Word;
+use crate::ytdlp::Progress;
+use anyhow::{Result, anyhow, bail};
 use futures_util::StreamExt;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
-
-const SAMPLE_RATE: u32 = 16_000;
 
 /// Settings model name → ggml file published by the whisper.cpp project.
 pub const MODELS: &[(&str, &str)] = &[
@@ -64,143 +64,60 @@ async fn model_path(name: &str, progress: &Progress) -> Result<PathBuf> {
     Ok(path)
 }
 
-async fn download_audio(url: &str, item: Option<u64>, dir: &Path) -> Result<PathBuf> {
-    // AAC in MP4 first: what symphonia decodes (YouTube's opus/webm is not). X labels its
-    // audio-only HLS streams "mp4" with an unknown codec. Smallest muxed video as a last resort,
-    // and for a plain audio file (a podcast episode's MP3) its only format.
-    let mut args: Vec<OsString> = vec![
-        "-q".into(),
-        "-f".into(),
-        "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio[acodec^=mp4a]/worst[ext=mp4][acodec!=none]/bestaudio/best".into(),
-        "-o".into(),
-        dir.join("audio.%(ext)s").into_os_string(),
-    ];
-    match item {
-        Some(i) => args.extend(["--playlist-items".into(), i.to_string().into()]),
-        None => args.push("--no-playlist".into()),
+/// Whisper already uses most cores; two transcriptions at once only make both slower.
+static ONE_AT_A_TIME: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+async fn wait_for_turn(progress: &Progress) -> Result<tokio::sync::SemaphorePermit<'static>> {
+    match ONE_AT_A_TIME.try_acquire() {
+        Ok(turn) => Ok(turn),
+        Err(_) => {
+            progress("waiting for another transcription…");
+            Ok(ONE_AT_A_TIME.acquire().await?)
+        }
     }
-    args.push(url.into());
-    ytdlp::run(args).await?;
-    std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .find(|p| p.file_stem().is_some_and(|s| s == "audio"))
-        .context("yt-dlp produced no audio file")
 }
 
-/// Decode to mono f32 at 16 kHz.
-fn decode(path: &Path) -> Result<Vec<f32>> {
-    use symphonia::core::{
-        audio::SampleBuffer, codecs::DecoderOptions, errors::Error, formats::FormatOptions,
-        io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
-    };
-    let mss = MediaSourceStream::new(Box::new(std::fs::File::open(path)?), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .context("unsupported audio container")?;
-    let mut format = probed.format;
-    // The first track symphonia can decode is the audio one (muxed files also carry video).
-    let codecs = symphonia::default::get_codecs();
-    let (track_id, mut rate, mut decoder) = format
-        .tracks()
-        .iter()
-        .find_map(|t| {
-            codecs
-                .make(&t.codec_params, &DecoderOptions::default())
-                .ok()
-                .map(|d| (t.id, t.codec_params.sample_rate, d))
-        })
-        .context("unsupported audio codec (tx decodes AAC, MP3 and PCM)")?;
-    // Fragmented MP4 (HLS, e.g. X) may not declare a rate up front; decoded frames always do.
-    let mut mono = Vec::new();
+/// Load the model and set the parameters both entry points share.
+fn prepare(model_file: &std::path::Path) -> Result<whisper_rs::WhisperState> {
+    use whisper_rs::{WhisperContext, WhisperContextParameters};
+    // whisper.cpp logs to stderr by default; route it through `log` (dropped below Info).
+    static HOOKS: std::sync::Once = std::sync::Once::new();
+    HOOKS.call_once(whisper_rs::install_logging_hooks);
+    let ctx = WhisperContext::new_with_params(model_file, WhisperContextParameters::default())
+        .map_err(|e| anyhow!("loading whisper model: {e}"))?;
+    ctx.create_state().map_err(|e| anyhow!("{e}"))
+}
+
+fn quiet(params: &mut whisper_rs::FullParams) {
+    // ggml's thread pool busy-waits: one worker per SMT sibling made a 40 s clip take 111 s
+    // instead of 2.5 s on an 8-core/16-thread CPU. Use about one thread per physical core.
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    params.set_n_threads((logical / 2).clamp(1, 8) as i32);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_special(false);
+    params.set_print_timestamps(false);
+}
+
+/// whisper-rs keeps the progress closure (and so the sender) alive, so the channel never
+/// closes: forward progress until the job itself finishes.
+async fn forward_progress<T>(
+    mut job: tokio::task::JoinHandle<Result<T>>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<i32>,
+    progress: &Progress,
+) -> Result<T> {
+    let mut last = -1;
     loop {
-        let packet = match format.next_packet() {
-            Ok(p) => p,
-            Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(Error::ResetRequired) => break,
-            Err(e) => return Err(e.into()),
-        };
-        if packet.track_id() != track_id {
-            continue;
+        tokio::select! {
+            result = &mut job => return result?,
+            Some(pct) = rx.recv() => {
+                if pct / 10 != last / 10 {
+                    progress(&format!("transcribing: {pct}%"));
+                    last = pct;
+                }
+            }
         }
-        let buf = match decoder.decode(&packet) {
-            Ok(b) => b,
-            Err(Error::DecodeError(_)) => continue, // corrupt frame: skip, as players do
-            Err(e) => return Err(e.into()),
-        };
-        let spec = *buf.spec();
-        rate = Some(spec.rate);
-        let channels = spec.channels.count().max(1);
-        let mut samples = SampleBuffer::<f32>::new(buf.capacity() as u64, spec);
-        samples.copy_interleaved_ref(buf);
-        mono.extend(
-            samples
-                .samples()
-                .chunks(channels)
-                .map(|f| f.iter().sum::<f32>() / channels as f32),
-        );
     }
-    Ok(resample(
-        &mono,
-        rate.context("audio has no decodable frames")?,
-        SAMPLE_RATE,
-    ))
-}
-
-/// Windowed-sinc low-pass at the target Nyquist, then linear interpolation. Plenty for speech.
-fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == to || input.is_empty() {
-        return input.to_vec();
-    }
-    let len = input.len() as i64;
-    // Low-pass taps (empty when upsampling: nothing to remove).
-    let half = 32i64;
-    let taps: Vec<f32> = if from > to {
-        let cutoff = 0.45 * to as f32 / from as f32; // cycles per input sample, just under the target Nyquist
-        (-half..=half)
-            .map(|n| {
-                let x = n as f32;
-                let sinc = if n == 0 {
-                    2.0 * cutoff
-                } else {
-                    (2.0 * std::f32::consts::PI * cutoff * x).sin() / (std::f32::consts::PI * x)
-                };
-                let hann = 0.5 + 0.5 * (std::f32::consts::PI * x / (half as f32 + 1.0)).cos();
-                sinc * hann
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    // Filtered value at input index j, computed only where an output sample needs it.
-    let at = |j: i64| -> f32 {
-        if taps.is_empty() {
-            return input[j.clamp(0, len - 1) as usize];
-        }
-        taps.iter()
-            .enumerate()
-            .map(|(k, t)| input[(j + k as i64 - half).clamp(0, len - 1) as usize] * t)
-            .sum()
-    };
-    let ratio = from as f64 / to as f64;
-    let n = (input.len() as f64 / ratio) as usize;
-    (0..n)
-        .map(|i| {
-            let pos = i as f64 * ratio;
-            let j = pos as i64;
-            let frac = (pos - j as f64) as f32;
-            let a = at(j);
-            a + (at(j + 1) - a) * frac
-        })
-        .collect()
 }
 
 pub async fn transcribe(
@@ -214,17 +131,10 @@ pub async fn transcribe(
     let model_file = model_path(model, progress).await?;
     let tmp = tempfile::tempdir()?;
     progress("downloading audio…");
-    let audio_file = download_audio(url, item, tmp.path()).await?;
-    // Whisper already uses most cores; two at once only makes both slower. Downloads overlap.
-    static ONE_AT_A_TIME: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let _turn = match ONE_AT_A_TIME.try_acquire() {
-        Ok(turn) => turn,
-        Err(_) => {
-            progress("waiting for another transcription…");
-            ONE_AT_A_TIME.acquire().await?
-        }
-    };
-    let audio = tokio::task::spawn_blocking(move || decode(&audio_file)).await??;
+    let audio_file = audio::download(url, item, tmp.path()).await?;
+    // Downloads overlap; the engine itself takes one turn at a time.
+    let _turn = wait_for_turn(progress).await?;
+    let audio = tokio::task::spawn_blocking(move || audio::decode(&audio_file)).await??;
     if audio.is_empty() {
         bail!("the audio track is empty");
     }
@@ -241,25 +151,13 @@ pub async fn transcribe(
     ));
     let lang = lang.map(String::from);
     let model_name = model.to_string();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<i32>();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<i32>();
     let job = tokio::task::spawn_blocking(move || -> Result<(Vec<Seg>, String)> {
-        use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
-        // whisper.cpp logs to stderr by default; route it through `log` (dropped below Info).
-        static HOOKS: std::sync::Once = std::sync::Once::new();
-        HOOKS.call_once(whisper_rs::install_logging_hooks);
-        let ctx = WhisperContext::new_with_params(&model_file, WhisperContextParameters::default())
-            .map_err(|e| anyhow!("loading whisper model: {e}"))?;
-        let mut state = ctx.create_state().map_err(|e| anyhow!("{e}"))?;
+        use whisper_rs::{FullParams, SamplingStrategy};
+        let mut state = prepare(&model_file)?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_language(Some(lang.as_deref().unwrap_or("auto")));
-        // ggml's thread pool busy-waits: one worker per SMT sibling made a 40 s clip take 111 s
-        // instead of 2.5 s on an 8-core/16-thread CPU. Use about one thread per physical core.
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        params.set_n_threads((logical / 2).clamp(1, 8) as i32);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_special(false);
-        params.set_print_timestamps(false);
+        quiet(&mut params);
         params.set_progress_callback_safe(move |pct: i32| {
             let _ = tx.send(pct);
         });
@@ -279,53 +177,198 @@ pub async fn transcribe(
         let detected = whisper_rs::get_lang_str(state.full_lang_id_from_state()).unwrap_or("?");
         Ok((segs, format!("whisper {model_name} ({detected})")))
     });
-    // whisper-rs keeps the progress closure (and so the sender) alive, so the channel never
-    // closes: forward progress until the job itself finishes.
-    let mut job = job;
-    let mut last = -1;
-    loop {
-        tokio::select! {
-            result = &mut job => return result?,
-            Some(pct) = rx.recv() => {
-                if pct / 10 != last / 10 {
-                    progress(&format!("transcribing: {pct}%"));
-                    last = pct;
-                }
+    forward_progress(job, rx, progress).await
+}
+
+/// One decoded token as whisper.cpp reports it; times in 10 ms units.
+#[derive(Debug, Clone, PartialEq)]
+struct RawToken {
+    text: String,
+    p: f32,
+    t0: i64,
+    t1: i64,
+}
+
+/// Word-level Whisper: token timestamps from whisper.cpp merged into words, `prompt` (a glossary
+/// of names and terms) as the decoder's initial prompt so spellings come out right. `conf` is the
+/// mean token probability of the word. Greedy decoding, like `transcribe`.
+pub async fn transcribe_words(
+    audio: Arc<Vec<f32>>,
+    lang: Option<&str>,
+    model: &str,
+    prompt: Option<&str>,
+    progress: &Progress,
+) -> Result<Vec<Word>> {
+    let model_file = model_path(model, progress).await?;
+    let _turn = wait_for_turn(progress).await?;
+    progress(&format!(
+        "transcribing {} of audio with whisper {model}…",
+        fmt_time(audio.len() as f64 / SAMPLE_RATE as f64)
+    ));
+    let lang = lang.map(String::from);
+    // whisper.cpp panics on interior NULs when it builds the C string.
+    let prompt = prompt
+        .map(|p| p.replace('\0', " "))
+        .filter(|p| !p.trim().is_empty());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<i32>();
+    let job = tokio::task::spawn_blocking(move || -> Result<Vec<Word>> {
+        use whisper_rs::{FullParams, SamplingStrategy};
+        let mut state = prepare(&model_file)?;
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_language(Some(lang.as_deref().unwrap_or("auto")));
+        quiet(&mut params);
+        params.set_token_timestamps(true);
+        if let Some(prompt) = &prompt {
+            params.set_initial_prompt(prompt);
+        }
+        params.set_progress_callback_safe(move |pct: i32| {
+            let _ = tx.send(pct);
+        });
+        state
+            .full(params, &audio)
+            .map_err(|e| anyhow!("transcription failed: {e}"))?;
+        let mut tokens = Vec::new();
+        for seg in (0..state.full_n_segments()).filter_map(|i| state.get_segment(i)) {
+            for tok in (0..seg.n_tokens()).filter_map(|i| seg.get_token(i)) {
+                let Ok(text) = tok.to_str_lossy() else {
+                    continue;
+                };
+                let data = tok.token_data();
+                tokens.push(RawToken {
+                    text: text.into_owned(),
+                    p: data.p,
+                    t0: data.t0,
+                    t1: data.t1,
+                });
+            }
+        }
+        Ok(words_from_tokens(&tokens))
+    });
+    forward_progress(job, rx, progress).await
+}
+
+/// Special tokens (`[_BEG_]`, `[_TT_150]`, `<|endoftext|>`) carry no speech.
+fn is_special(text: &str) -> bool {
+    (text.starts_with("[_") && text.ends_with(']'))
+        || (text.starts_with("<|") && text.ends_with("|>"))
+}
+
+/// Merge sub-word tokens into words. A token starting with a space opens a new word; punctuation
+/// and word pieces attach to the word before them. whisper.cpp's token times are heuristic and may
+/// overlap or run backwards, so starts are made monotone and an end never passes the next start.
+fn words_from_tokens(tokens: &[RawToken]) -> Vec<Word> {
+    struct Acc {
+        text: String,
+        start: i64,
+        end: i64,
+        p_sum: f32,
+        n: u32,
+    }
+    let mut acc: Vec<Acc> = Vec::new();
+    // A lone space token only says the next token starts a word.
+    let mut space_pending = false;
+    for t in tokens.iter().filter(|t| !is_special(&t.text)) {
+        let piece = t.text.trim_start();
+        if piece.is_empty() {
+            space_pending = true;
+            continue;
+        }
+        let opens = space_pending || t.text.starts_with(' ') || acc.is_empty();
+        space_pending = false;
+        if opens {
+            acc.push(Acc {
+                text: piece.to_string(),
+                start: t.t0,
+                end: t.t1.max(t.t0),
+                p_sum: t.p,
+                n: 1,
+            });
+        } else if let Some(w) = acc.last_mut() {
+            w.text.push_str(piece);
+            w.end = w.end.max(t.t1);
+            w.p_sum += t.p;
+            w.n += 1;
+        }
+    }
+    let mut words: Vec<Word> = acc
+        .iter()
+        .map(|a| Word {
+            text: a.text.clone(),
+            start: a.start as f64 / 100.0,
+            end: a.end as f64 / 100.0,
+            conf: Some((a.p_sum / a.n as f32).clamp(0.0, 1.0)),
+        })
+        .collect();
+    for i in 0..words.len() {
+        if i > 0 && words[i].start < words[i - 1].start {
+            words[i].start = words[i - 1].start;
+        }
+        words[i].end = words[i].end.max(words[i].start);
+        if let Some(next) = acc.get(i + 1) {
+            let next_start = (next.start as f64 / 100.0).max(words[i].start);
+            if words[i].end > next_start {
+                words[i].end = next_start;
             }
         }
     }
+    words
 }
 
 #[cfg(test)]
 mod tests {
-    use super::resample;
+    use super::*;
 
-    #[test]
-    fn resample_keeps_duration_and_passes_low_tones() {
-        let tone: Vec<f32> = (0..48_000)
-            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
-            .collect();
-        let out = resample(&tone, 48_000, 16_000);
-        assert_eq!(out.len(), 16_000);
-        let rms = (out.iter().map(|x| x * x).sum::<f32>() / out.len() as f32).sqrt();
-        assert!(
-            (rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.05,
-            "440 Hz should pass the 7.2 kHz low-pass, rms={rms}"
-        );
+    fn tok(text: &str, p: f32, t0: i64, t1: i64) -> RawToken {
+        RawToken {
+            text: text.into(),
+            p,
+            t0,
+            t1,
+        }
     }
 
     #[test]
-    fn resample_removes_tones_above_target_nyquist() {
-        let tone: Vec<f32> = (0..48_000)
-            .map(|i| (2.0 * std::f32::consts::PI * 12_000.0 * i as f32 / 48_000.0).sin())
-            .collect();
-        let out = resample(&tone, 48_000, 16_000);
-        let rms = (out[100..out.len() - 100].iter().map(|x| x * x).sum::<f32>()
-            / (out.len() - 200) as f32)
-            .sqrt();
-        assert!(
-            rms < 0.05,
-            "12 kHz would alias into the 16 kHz signal, rms={rms}"
-        );
+    fn subword_tokens_merge_into_one_word_with_mean_probability() {
+        let words = words_from_tokens(&[
+            tok("[_BEG_]", 1.0, 0, 0),
+            tok(" Kub", 0.5, 10, 20),
+            tok("ern", 0.9, 20, 30),
+            tok("etes", 0.7, 30, 45),
+            tok(",", 0.99, 45, 45),
+            tok(" is", 0.8, 50, 60),
+            tok("<|endoftext|>", 1.0, 60, 60),
+        ]);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "Kubernetes,");
+        assert_eq!((words[0].start, words[0].end), (0.10, 0.45));
+        let conf = words[0].conf.unwrap();
+        assert!((conf - (0.5 + 0.9 + 0.7 + 0.99) / 4.0).abs() < 1e-5);
+        assert_eq!(words[1].text, "is");
+    }
+
+    #[test]
+    fn overlapping_and_backwards_token_times_become_monotone() {
+        let words = words_from_tokens(&[
+            tok(" one", 0.9, 100, 180),
+            tok(" two", 0.9, 150, 160),
+            tok(" three", 0.9, 120, 90),
+        ]);
+        let times: Vec<(f64, f64)> = words.iter().map(|w| (w.start, w.end)).collect();
+        assert_eq!(times, vec![(1.0, 1.5), (1.5, 1.5), (1.5, 1.5)]);
+        assert!(words.iter().all(|w| w.end >= w.start));
+    }
+
+    #[test]
+    fn whitespace_only_tokens_are_not_words_but_open_the_next_one() {
+        let words = words_from_tokens(&[tok(" ", 0.9, 0, 5), tok(" Hi", 0.9, 5, 20)]);
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, "Hi");
+        let words = words_from_tokens(&[
+            tok(" and", 0.9, 0, 5),
+            tok(" ", 0.9, 5, 6),
+            tok("20", 0.9, 6, 20),
+        ]);
+        let text: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(text, ["and", "20"]);
     }
 }

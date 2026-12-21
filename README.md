@@ -137,6 +137,35 @@ The first-screening option can analyze the latest upload from each newly followe
 
 You can use the terminal without a chat integration. To read the brief in Codex or Claude, see [connecting your app](#optional-followed-channels-and-chat-apps). Keep the computer on for scheduled runs; your AI app can be closed.
 
+## Offline transcript library
+
+```sh
+tx follow @Fireship @aiDotEngineer
+tx list
+tx sync                       # newest 50 uploads per followed YouTube channel
+tx sync --channel @Fireship --limit 100
+tx list --videos              # saved video IDs and transcript variants
+tx search "agent orchestration"
+tx transcript VIDEO_ID
+tx export --format markdown > library.md
+tx export VIDEO_ID --format jsonl > video.jsonl
+```
+
+`follow` and `sync` don't call an AI agent. Sync fetches platform captions only, never audio.
+It keeps older videos, skips saved captions, reports missing tracks separately from errors and tries
+missing tracks again when they're in the requested window. Podcasts use the existing feed workflow.
+Following is shared with `tx run` and MCP: if you've opted into a scheduled brief, that separate
+schedule still screens new uploads. Following a channel doesn't schedule a brief or analyze its backlog.
+
+Search matches a literal phrase across all stored versions. Reading and exporting prefer default
+captions; pass `--variant precise` (or another variant from `tx list --videos`) for a specific version.
+`tx export` streams one transcript per matching video, or just the ID you specify. JSONL includes
+the video ID and structured cues. These commands work offline.
+
+`tx analyze VIDEO_ID -g codex` explicitly sends the stored transcript for review. `--question` changes
+what to review. `tx history VIDEO_ID` shows saved reviews, newest first. Reviewing again doesn't
+erase the previous result. The brief uses the latest review.
+
 ## Terminal reference
 
 In this table, replace `URL` with a quoted video or episode link.
@@ -153,6 +182,7 @@ In this table, replace `URL` with a quoted video or episode link.
 | Save the transcript | `tx URL > transcript.txt` |
 | Fetch a fresh transcript | `tx URL -r` |
 | Transcribe audio locally instead of using captions | `tx URL -w -m base` |
+| Make the most accurate transcript (captions + local Parakeet, disagreements settled by your agent) | `tx URL --precise` |
 | See every option | `tx --help` |
 
 **Keep the URLs first.** `-q` takes an optional question; `-a` requires one. Choose one analysis mode per command: `-q`, `-a`, or `-c`; several links work with `-q`. Running `tx` with no URL starts optional onboarding on first use; it is not a video review.
@@ -196,6 +226,27 @@ This does not follow the channel or add those analyses to your daily brief. If y
 The table above is for link commands. Subcommands use `--agent codex` or `--agent claude`, without a model suffix: for example, `tx run --agent codex -j 3` or `tx channel @fireship --agent claude --top 5`. These use that agent's configured default model.
 
 **`-m` is different:** it selects the local Whisper transcription model, not the AI that analyzes the transcript. Choices: `tiny`, `base`, `small` (default), `medium`, `large-v3-turbo`.
+
+### Most accurate transcript: `--precise`
+
+```sh
+tx URL --precise                    # captions + Parakeet, your agent settles the disagreements
+tx URL --precise --speakers         # also label who speaks: "[02:10] S2: …"
+tx URL --precise --sources captions,parakeet,whisper -m large-v3-turbo
+tx URL --precise --no-adjudicate    # no agent: the Parakeet wording wherever the sources disagree
+tx URL --precise --json out.json --dump-dir out/
+```
+
+`--precise` makes several independent transcripts of the same audio and compares them word by word:
+
+1. **Sources.** YouTube captions with per-word timings (the manual English track when there is one, otherwise the auto-generated `en-orig`/`en` track; `--auto-captions` forces the auto track), and [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) running locally (about 13× real time on a laptop CPU, with punctuation and casing). `--sources` adds Whisper (`-m`, default large-v3-turbo here; about real time, so it stays opt-in) or drops one. `--sources captions,parakeet,whisper-differ` runs Whisper only on short windows around the stretches the other two disagree about and counts it as a third vote there. Without captions, tx runs on what is left. The first Parakeet run downloads about 700 MB; `--speakers` downloads a 400 MB diarization model.
+2. **Agreement.** Words every source heard are kept as they are. For the rest: if only one source has words for a stretch, its words stand; if two of three sources agree, that wording stands.
+3. **Your agent decides what is left.** Remaining disagreements go to your agent (`-g codex`, `-g claude:haiku`, …; the same agent selection as `-q`) in batches with the surrounding words, the video title and a glossary. It may only choose between the candidates or spell a name or term as the glossary does (“clawed md” → `CLAUDE.md`); an answer that paraphrases, adds or drops words is rejected and the first source's wording is kept, marked `unresolved`. Only the disagreements are sent, not the transcript. With `--no-adjudicate`, or when no agent is installed, nothing is sent.
+4. **Glossary.** Names and terms from the video's title, description, chapter titles, channel and tags, plus `glossary.txt` in tx's data folder and `--glossary FILE` (one term per line). The glossary also prompts Whisper.
+
+The transcript prints like any other (`-T` omits timestamps); `-q`, `-a` and `-c` work on it. Each source's words are cached separately in SQLite, so running again with another agent or without `--no-adjudicate` does not repeat Parakeet or Whisper; `-r` refreshes them.
+
+`--json FILE` writes every word with `start`, `end`, `conf` (when the source has one), `speaker` and `status` (`agree`, `majority`, `single`, `adjudicated` or `unresolved`), the agent's decisions (options by source, the chosen text, whether it was accepted) and counts. `--dump-dir DIR` writes one plain-text file per source, the combination before the agent (`<id>.combined-noadj.txt`), the final text (`<id>.final.txt`) and the JSON, for comparing against a reference. With several links, `--precise` prints one transcript after another (no `-q`, `-a`, `-c` or `--json`).
 
 ### Colors, caching, and waiting
 
@@ -371,6 +422,9 @@ Cursor's chat history is stored in a different format and isn't read yet.
 | `find_podcasts` | search Apple's podcast directory for a show's feed |
 | `import_subscriptions` | import your YouTube subscriptions from a signed-in browser (`chrome`, `firefox`, `chrome:Profile 2`…) or a Google Takeout export, or your podcasts from an OPML file |
 | `check_new_videos` | poll watched channels and podcasts (RSS); list uploads waiting for analysis, with show notes for episodes |
+| `sync_transcripts` | collect YouTube captions without AI, optionally by channel and limit |
+| `search_transcripts` / `get_stored_transcript` | search and read the local library without fetching or transcribing |
+| `analysis_history` / `list_digests` | saved reviews for a video and recent digest history |
 | `get_transcript` | timestamped transcript of a tx video or episode or any URL, in parts for long ones; long local transcriptions keep running between calls |
 | `save_analysis` / `skip_video` / `pass_video` | store the agent's score, verdict, TL;DR, takeaways and watch advice; retry later; or pass on an off-profile episode without transcribing it |
 | `recent_videos` | a channel's latest uploads, including ones from before you watched it |
@@ -387,7 +441,12 @@ In apps that support MCP Apps (the Codex app, Claude Desktop, claude.ai), result
 
 ## Data
 
-A SQLite database and digests in `~/.local/share/tx` (Linux), `~/Library/Application Support/tx` (macOS) or `%LOCALAPPDATA%\tx` (Windows), plus the downloaded narrator voice in its `tts` folder. Transcripts and spoken lines are cached in the OS cache folder. A profile learned with `tx learn` is stored in the same database; `tx learn --off` or `tx reset` deletes it.
+`tx.db` holds your follows, video metadata, transcripts, search index, analysis history, digests and
+settings. This includes links you open directly, even when you don't follow the channel. The data folder
+is `~/.local/share/tx` (Linux), `~/Library/Application Support/tx` (macOS) or `%LOCALAPPDATA%\tx`
+(Windows); override with `TX_DATA_DIR`. Use SQLite's `.backup` command for a consistent copy while
+tx is running. Downloaded tools and models, temporary files, cached narration and Markdown exports
+stay outside the database. `tx learn --off` or `tx reset` deletes your learned profile.
 
 ## Build from source
 

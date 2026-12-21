@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, FixedOffset};
 use regex::Regex;
 use rusqlite::params;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -235,14 +236,28 @@ pub fn initial_status(published: &str, watching_since: Option<&str>) -> &'static
     }
 }
 
-/// When YouTube's feed is down (it 404s for hours at a time): the channel's Videos tab via
-/// yt-dlp, newest first, without dates.
-async fn videos_tab(channel_id: &str) -> Result<Vec<Entry>> {
+/// How many of a channel's newest uploads YouTube's feed lists; also what the Videos tab fallback reads.
+pub(crate) const FEED_WINDOW: usize = 15;
+
+/// One row of a channel's Videos tab, as the flat listing gives it: no date, but views and length.
+pub(crate) struct TabVideo {
+    pub id: String,
+    pub title: String,
+    pub link: String,
+    pub views: Option<i64>,
+    pub duration: Option<f64>,
+    /// A live stream or premiere that hasn't finished: no captions yet.
+    pub unfinished: bool,
+}
+
+/// The channel's newest `limit` uploads from its Videos tab (shorts live in their own tab),
+/// newest first.
+pub(crate) async fn tab(channel_id: &str, limit: usize) -> Result<Vec<TabVideo>> {
     let info = ytdlp::json(vec![
         "--flat-playlist".into(),
         "-J".into(),
         "--playlist-items".into(),
-        "1:15".into(),
+        format!("1:{limit}").into(),
         format!("https://www.youtube.com/channel/{channel_id}/videos").into(),
     ])
     .await?;
@@ -251,18 +266,54 @@ async fn videos_tab(channel_id: &str) -> Result<Vec<Entry>> {
         .into_iter()
         .flatten()
         .filter_map(|e| {
-            Some(Entry {
+            Some(TabVideo {
                 id: e["id"].as_str()?.to_string(),
                 title: e["title"].as_str().unwrap_or_default().to_string(),
                 link: e["url"].as_str().unwrap_or_default().to_string(),
-                published: String::new(),
+                views: e["view_count"]
+                    .as_i64()
+                    .or_else(|| e["view_count"].as_f64().map(|v| v as i64)),
+                duration: e["duration"].as_f64(),
+                unfinished: matches!(e["live_status"].as_str(), Some("is_live" | "is_upcoming")),
             })
         })
         .collect())
 }
 
+/// When YouTube's feed is down (it 404s for hours at a time): the channel's Videos tab via
+/// yt-dlp, newest first, without dates.
+async fn videos_tab(channel_id: &str) -> Result<Vec<Entry>> {
+    Ok(tab(channel_id, FEED_WINDOW)
+        .await?
+        .into_iter()
+        .map(|v| Entry {
+            id: v.id,
+            title: v.title,
+            link: v.link,
+            published: String::new(),
+        })
+        .collect())
+}
+
+/// Upload times of the videos the channel's feed lists, by video id; None while the feed is down.
+pub(crate) async fn feed_dates(channel_id: &str) -> Option<HashMap<String, String>> {
+    match feed(channel_id).await {
+        Ok(entries) => Some(
+            entries
+                .into_iter()
+                .filter(|e| !e.id.is_empty() && !e.published.is_empty())
+                .map(|e| (e.id, e.published))
+                .collect(),
+        ),
+        Err(e) => {
+            log::info!("no feed for {channel_id}: {e:#}");
+            None
+        }
+    }
+}
+
 /// A video's exact upload time, for new ones found without the feed.
-async fn published_at(video_id: &str) -> Option<String> {
+pub(crate) async fn published_at(video_id: &str) -> Option<String> {
     let info = ytdlp::json(vec![
         "-J".into(),
         "--skip-download".into(),
