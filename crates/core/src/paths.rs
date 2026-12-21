@@ -28,7 +28,7 @@ pub fn data_dir() -> PathBuf {
     p
 }
 
-/// Disposable transcript cache.
+/// Disposable files, not the transcript library.
 pub fn cache_dir() -> PathBuf {
     let p = dirs::cache_dir()
         .unwrap_or_else(env::temp_dir)

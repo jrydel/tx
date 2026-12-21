@@ -1,7 +1,7 @@
 //! Transcripts via the bundled yt-dlp binary: platform captions first, local Whisper otherwise.
 
 use crate::captions::{Seg, Transcript, parse_json3, parse_vtt};
-use crate::paths;
+use crate::{db, library, paths};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
@@ -195,30 +195,8 @@ pub async fn info(url: &str, progress: &Progress) -> Result<(Value, Option<u64>)
     Ok((info, item))
 }
 
-pub async fn fetch(
-    url: &str,
-    lang: Option<&str>,
-    force_whisper: bool,
-    model: &str,
-    progress: &Progress,
-) -> Result<Transcript> {
-    let (info, item) = info(url, progress).await?;
-    let got = if force_whisper {
-        None
-    } else {
-        captions(&info, lang).await?
-    };
-    let (segs, source) = match got {
-        Some(g) => g,
-        None => {
-            if !force_whisper {
-                progress("no captions found; transcribing the audio locally");
-            }
-            crate::whisper::transcribe(url, item, info["duration"].as_f64(), lang, model, progress)
-                .await?
-        }
-    };
-    Ok(Transcript {
+fn transcript(url: &str, info: &Value, (segs, source): (Vec<Seg>, String)) -> Transcript {
+    Transcript {
         title: info["title"].as_str().unwrap_or(url).to_string(),
         url: url.to_string(),
         uploader: info["uploader"]
@@ -228,23 +206,18 @@ pub async fn fetch(
         duration: info["duration"].as_f64(),
         source,
         segs,
-    })
+    }
 }
 
-/// Where `load` caches the transcript of `url` for these options.
-pub fn cache_path(url: &str, lang: Option<&str>, whisper: bool, model: &str) -> PathBuf {
-    let mode = if whisper {
-        format!("whisper:{model}")
-    } else {
-        "auto".into()
-    };
-    let key = sha1_smol::Sha1::from(format!("{url}|{}|{mode}", lang.unwrap_or("None")))
-        .digest()
-        .to_string();
-    paths::cache_dir().join(format!("{}.json", &key[..16]))
+/// Sync never downloads audio, runs local models or asks an agent.
+pub async fn captions_only(url: &str) -> Result<Option<Transcript>> {
+    let silent: Progress = Box::new(|_| {});
+    let (info, _) = info(url, &silent).await?;
+    Ok(captions(&info, None)
+        .await?
+        .map(|track| transcript(url, &info, track)))
 }
 
-/// Cached transcript for `url`; returns it with its cache path (.json).
 pub async fn load(
     url: &str,
     lang: Option<&str>,
@@ -252,17 +225,55 @@ pub async fn load(
     model: &str,
     refresh: bool,
     progress: &Progress,
-) -> Result<(Transcript, PathBuf)> {
-    let path = cache_path(url, lang, whisper, model);
-    if !refresh
-        && let Ok(bytes) = tokio::fs::read(&path).await
-        && let Ok(t) = serde_json::from_slice(&bytes)
-    {
-        return Ok((t, path));
+) -> Result<Transcript> {
+    let variant = |base: &str| match lang {
+        Some(lang) => format!("{base}:{lang}"),
+        None => base.to_owned(),
+    };
+    let captions_key = variant("captions");
+    // A previous forced audio transcription says nothing about whether captions exist.
+    let prefix = if whisper { "whisper" } else { "auto-whisper" };
+    let audio_key = variant(&format!("{prefix}:{model}"));
+    if !refresh {
+        let conn = db::connect()?;
+        if let Some(id) = library::video_id(&conn, url)? {
+            if !whisper && let Some(t) = library::get(&conn, &id, Some(&captions_key))? {
+                return Ok(t);
+            }
+            if let Some(t) = library::get(&conn, &id, Some(&audio_key))? {
+                return Ok(t);
+            }
+        }
     }
-    let t = fetch(url, lang, whisper, model, progress).await?;
-    tokio::fs::write(&path, serde_json::to_vec(&t)?).await?;
-    Ok((t, path))
+    let (info, item) = info(url, progress).await?;
+    let track = if whisper {
+        None
+    } else {
+        captions(&info, lang).await?
+    };
+    let (track, key) = match track {
+        Some(track) => (track, captions_key),
+        None => {
+            if !whisper {
+                progress("no captions found; transcribing the audio locally");
+            }
+            (
+                crate::whisper::transcribe(
+                    url,
+                    item,
+                    info["duration"].as_f64(),
+                    lang,
+                    model,
+                    progress,
+                )
+                .await?,
+                audio_key,
+            )
+        }
+    };
+    let t = transcript(url, &info, track);
+    library::save_link(&db::connect()?, &t, &info, &key, None, None)?;
+    Ok(t)
 }
 
 /// A direct URL of a YouTube video's file on Google's CDN, with picture and sound in one file

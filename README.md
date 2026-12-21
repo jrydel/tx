@@ -137,6 +137,35 @@ The first-screening option can analyze the latest upload from each newly followe
 
 You can use the terminal without a chat integration. To read the brief in Codex or Claude, see [connecting your app](#optional-followed-channels-and-chat-apps). Keep the computer on for scheduled runs; your AI app can be closed.
 
+## Offline transcript library
+
+```sh
+tx follow @Fireship @aiDotEngineer
+tx list
+tx sync                       # newest 50 uploads per followed YouTube channel
+tx sync --channel @Fireship --limit 100
+tx list --videos              # saved video IDs and transcript variants
+tx search "agent orchestration"
+tx transcript VIDEO_ID
+tx export --format markdown > library.md
+tx export VIDEO_ID --format jsonl > video.jsonl
+```
+
+`follow` and `sync` don't call an AI agent. Sync fetches platform captions only, never audio.
+It keeps older videos, skips saved captions, reports missing tracks separately from errors and tries
+missing tracks again when they're in the requested window. Podcasts use the existing feed workflow.
+Following is shared with `tx run` and MCP: if you've opted into a scheduled brief, that separate
+schedule still screens new uploads. Following a channel doesn't schedule a brief or analyze its backlog.
+
+Search matches a literal phrase across all stored versions. Reading and exporting prefer default
+captions; pass `--variant precise` (or another variant from `tx list --videos`) for a specific version.
+`tx export` streams one transcript per matching video, or just the ID you specify. JSONL includes
+the video ID and structured cues. These commands work offline.
+
+`tx analyze VIDEO_ID -g codex` explicitly sends the stored transcript for review. `--question` changes
+what to review. `tx history VIDEO_ID` shows saved reviews, newest first. Reviewing again doesn't
+erase the previous result. The brief uses the latest review.
+
 ## Terminal reference
 
 In this table, replace `URL` with a quoted video or episode link.
@@ -215,7 +244,7 @@ tx URL --precise --json out.json --dump-dir out/
 3. **Your agent decides what is left.** Remaining disagreements go to your agent (`-g codex`, `-g claude:haiku`, …; the same agent selection as `-q`) in batches with the surrounding words, the video title and a glossary. It may only choose between the candidates or spell a name or term as the glossary does (“clawed md” → `CLAUDE.md`); an answer that paraphrases, adds or drops words is rejected and the first source's wording is kept, marked `unresolved`. Only the disagreements are sent, not the transcript. With `--no-adjudicate`, or when no agent is installed, nothing is sent.
 4. **Glossary.** Names and terms from the video's title, description, chapter titles, channel and tags, plus `glossary.txt` in tx's data folder and `--glossary FILE` (one term per line). The glossary also prompts Whisper.
 
-The transcript prints like any other (`-T` omits timestamps); `-q`, `-a` and `-c` work on it. Each source's words are cached separately in the OS cache folder, so running again with another agent or without `--no-adjudicate` does not repeat Parakeet or Whisper; `-r` refreshes them.
+The transcript prints like any other (`-T` omits timestamps); `-q`, `-a` and `-c` work on it. Each source's words are cached separately in SQLite, so running again with another agent or without `--no-adjudicate` does not repeat Parakeet or Whisper; `-r` refreshes them.
 
 `--json FILE` writes every word with `start`, `end`, `conf` (when the source has one), `speaker` and `status` (`agree`, `majority`, `single`, `adjudicated` or `unresolved`), the agent's decisions (options by source, the chosen text, whether it was accepted) and counts. `--dump-dir DIR` writes one plain-text file per source, the combination before the agent (`<id>.combined-noadj.txt`), the final text (`<id>.final.txt`) and the JSON, for comparing against a reference. With several links, `--precise` prints one transcript after another (no `-q`, `-a`, `-c` or `--json`).
 
@@ -393,6 +422,9 @@ Cursor's chat history is stored in a different format and isn't read yet.
 | `find_podcasts` | search Apple's podcast directory for a show's feed |
 | `import_subscriptions` | import your YouTube subscriptions from a signed-in browser (`chrome`, `firefox`, `chrome:Profile 2`…) or a Google Takeout export, or your podcasts from an OPML file |
 | `check_new_videos` | poll watched channels and podcasts (RSS); list uploads waiting for analysis, with show notes for episodes |
+| `sync_transcripts` | collect YouTube captions without AI, optionally by channel and limit |
+| `search_transcripts` / `get_stored_transcript` | search and read the local library without fetching or transcribing |
+| `analysis_history` / `list_digests` | saved reviews for a video and recent digest history |
 | `get_transcript` | timestamped transcript of a tx video or episode or any URL, in parts for long ones; long local transcriptions keep running between calls |
 | `save_analysis` / `skip_video` / `pass_video` | store the agent's score, verdict, TL;DR, takeaways and watch advice; retry later; or pass on an off-profile episode without transcribing it |
 | `recent_videos` | a channel's latest uploads, including ones from before you watched it |
@@ -409,7 +441,12 @@ In apps that support MCP Apps (the Codex app, Claude Desktop, claude.ai), result
 
 ## Data
 
-A SQLite database and digests in `~/.local/share/tx` (Linux), `~/Library/Application Support/tx` (macOS) or `%LOCALAPPDATA%\tx` (Windows), plus the downloaded narrator voice in its `tts` folder. Transcripts and spoken lines are cached in the OS cache folder. A profile learned with `tx learn` is stored in the same database; `tx learn --off` or `tx reset` deletes it.
+`tx.db` holds your follows, video metadata, transcripts, search index, analysis history, digests and
+settings. This includes links you open directly, even when you don't follow the channel. The data folder
+is `~/.local/share/tx` (Linux), `~/Library/Application Support/tx` (macOS) or `%LOCALAPPDATA%\tx`
+(Windows); override with `TX_DATA_DIR`. Use SQLite's `.backup` command for a consistent copy while
+tx is running. Downloaded tools and models, temporary files, cached narration and Markdown exports
+stay outside the database. `tx learn --off` or `tx reset` deletes your learned profile.
 
 ## Build from source
 

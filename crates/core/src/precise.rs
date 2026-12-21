@@ -10,9 +10,10 @@ use crate::captions::{self, Seg, Transcript, fmt_time};
 use crate::parakeet::{self, Turn};
 use crate::words::{Hypothesis, Region, Word, align, key};
 use crate::ytdlp::{self, Progress};
-use crate::{agent, audio, paths, whisper};
+use crate::{agent, audio, db, library, paths, whisper};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -1282,32 +1283,41 @@ fn sha(s: &str) -> String {
     sha1_smol::Sha1::from(s).digest().to_string()[..16].to_string()
 }
 
-fn cache_file(scope: &str, kind: &str) -> PathBuf {
-    paths::cache_dir().join(format!("precise-{}.json", sha(&format!("{scope}|{kind}"))))
+fn cache_key(scope: &str, kind: &str) -> String {
+    format!("{scope}|{kind}")
 }
 
-async fn read_cache<T: DeserializeOwned>(path: &Path, refresh: bool) -> Option<T> {
+fn read_cache<T: DeserializeOwned>(key: &str, refresh: bool) -> Result<Option<T>> {
     if refresh {
-        return None;
+        return Ok(None);
     }
-    serde_json::from_slice(&tokio::fs::read(path).await.ok()?).ok()
+    let data: Option<Vec<u8>> = db::connect()?
+        .query_row("SELECT data FROM precise_cache WHERE key=?1", [key], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(data.and_then(|bytes| serde_json::from_slice(&bytes).ok()))
 }
 
-async fn write_cache<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    Ok(tokio::fs::write(path, serde_json::to_vec(value)?).await?)
+fn write_cache<T: Serialize>(key: &str, value: &T) -> Result<()> {
+    db::connect()?.execute(
+        "INSERT INTO precise_cache(key,data) VALUES (?1,?2)
+         ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+        rusqlite::params![key, serde_json::to_vec(value)?],
+    )?;
+    Ok(())
 }
 
-/// `make`'s result, kept in the cache at `path`.
 async fn cached<T: Serialize + DeserializeOwned>(
-    path: PathBuf,
+    key: String,
     refresh: bool,
     make: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    if let Some(v) = read_cache(&path, refresh).await {
+    if let Some(v) = read_cache(&key, refresh)? {
         return Ok(v);
     }
     let v = make.await?;
-    write_cache(&path, &v).await?;
+    write_cache(&key, &v)?;
     Ok(v)
 }
 
@@ -1458,10 +1468,10 @@ async fn whisper_differ(
             (win.start * 1000.0).round() as i64,
             (win.end * 1000.0).round() as i64
         );
-        let path = cache_file(scope, &key);
+        let path = cache_key(scope, &key);
         stats.windows += 1;
         stats.audio_s += win.end - win.start;
-        let words = match read_cache::<Vec<Word>>(&path, o.refresh).await {
+        let words = match read_cache::<Vec<Word>>(&path, o.refresh)? {
             Some(w) => w,
             None => {
                 if n % 10 == 0 {
@@ -1478,7 +1488,7 @@ async fn whisper_differ(
                 let words =
                     whisper_window(samples, win, lang, &o.whisper_model, prompt.as_deref()).await?;
                 stats.secs += started.elapsed().as_secs_f64();
-                write_cache(&path, &words).await?;
+                write_cache(&path, &words)?;
                 words
             }
         };
@@ -1542,7 +1552,7 @@ pub async fn run(o: &Options, progress: &Progress) -> Result<Report> {
     };
     let mut hyps: Vec<Hypothesis> = Vec::new();
     if wants(Source::Parakeet) {
-        let path = cache_file(&scope, &format!("parakeet|{}", parakeet::MODEL));
+        let path = cache_key(&scope, &format!("parakeet|{}", parakeet::MODEL));
         let hyp = cached(path, o.refresh, async {
             let samples = audio.get(progress).await?;
             Ok(Hypothesis {
@@ -1554,7 +1564,7 @@ pub async fn run(o: &Options, progress: &Progress) -> Result<Report> {
         hyps.push(hyp);
     }
     if wants(Source::Captions) {
-        let path = cache_file(
+        let path = cache_key(
             &scope,
             &format!(
                 "captions|{}|{}",
@@ -1562,11 +1572,11 @@ pub async fn run(o: &Options, progress: &Progress) -> Result<Report> {
                 o.auto_captions
             ),
         );
-        match read_cache::<Hypothesis>(&path, o.refresh).await {
+        match read_cache::<Hypothesis>(&path, o.refresh)? {
             Some(h) => hyps.push(h),
             None => match caption_hypothesis(&info, o.lang.as_deref(), o.auto_captions).await {
                 Ok(Some(h)) => {
-                    write_cache(&path, &h).await?;
+                    write_cache(&path, &h)?;
                     hyps.push(h);
                 }
                 Ok(None) => progress("no word-timed captions; continuing without them"),
@@ -1578,7 +1588,7 @@ pub async fn run(o: &Options, progress: &Progress) -> Result<Report> {
     }
     if wants(Source::Whisper) {
         let prompt = glossary.whisper_prompt();
-        let path = cache_file(
+        let path = cache_key(
             &scope,
             &format!(
                 "whisper|{}|{}|{}",
@@ -1645,7 +1655,7 @@ pub async fn run(o: &Options, progress: &Progress) -> Result<Report> {
     let (mut words, decisions) = finish(&combined, &answers, &glossary);
 
     if o.speakers {
-        let path = cache_file(&scope, "diarize|nemotron-3-diarization");
+        let path = cache_key(&scope, "diarize|nemotron-3-diarization");
         let turns: Vec<Turn> = cached(path, o.refresh, async {
             parakeet::diarize(audio.get(progress).await?, progress).await
         })
@@ -1680,7 +1690,7 @@ pub async fn run(o: &Options, progress: &Progress) -> Result<Report> {
     if o.speakers {
         source_line.push_str(" · speakers");
     }
-    Ok(Report {
+    let report = Report {
         id: video_id
             .chars()
             .map(|c| {
@@ -1709,7 +1719,16 @@ pub async fn run(o: &Options, progress: &Progress) -> Result<Report> {
             agent_calls: calls,
         },
         source_line,
-    })
+    };
+    library::save_link(
+        &db::connect()?,
+        &report.transcript(true),
+        &info,
+        "precise",
+        Some(&report.render(true)),
+        Some(&serde_json::to_string(&report.output)?),
+    )?;
+    Ok(report)
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -2,8 +2,9 @@
 
 use crate::captions::fmt_time;
 use crate::db::{self, Video};
+use crate::history::{self, NewDigest};
 use anyhow::{Result, bail};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -206,7 +207,8 @@ pub struct Digest {
     pub total: usize,
 }
 
-/// Everything analyzed since the previous digest, written as one markdown file.
+/// Everything analyzed since the previous digest: stored in the history and written as one
+/// markdown file, or neither when the file can't be written.
 pub fn write_digest(conn: &Connection) -> Result<Digest> {
     let since = db::get_value(conn, "digest_at")?;
     let min = db::get_settings(conn)?.notify_min as i64;
@@ -247,8 +249,27 @@ pub fn write_digest(conn: &Connection) -> Result<Digest> {
     let dir = digest_dir(conn)?;
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("tx-{}.md", date.format("%Y-%m-%d-%H%M")));
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    history::add_digest(
+        &tx,
+        &NewDigest {
+            kind: history::DIGEST,
+            title: md
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches("# "),
+            channel: None,
+            markdown: &md,
+            worth: worth.len(),
+            total: videos.len(),
+            path: Some(&path),
+            created_at: None,
+        },
+    )?;
+    db::set_value(&tx, "digest_at", &db::now())?;
     std::fs::write(&path, &md)?;
-    db::set_value(conn, "digest_at", &db::now())?;
+    tx.commit()?;
     Ok(Digest {
         path: Some(path),
         markdown: md,
@@ -257,9 +278,154 @@ pub fn write_digest(conn: &Connection) -> Result<Digest> {
     })
 }
 
+/// A `tx channel` report with the analyses behind it: stored in the history and written to the
+/// digest folder as `channel-<name>-<date>.md`, or neither when the file can't be written.
+pub fn write_channel_report(
+    conn: &Connection,
+    name: &str,
+    report: &str,
+    analyses: &str,
+) -> Result<PathBuf> {
+    let dir = digest_dir(conn)?;
+    std::fs::create_dir_all(&dir)?;
+    let slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let path = dir.join(format!(
+        "channel-{slug}-{}.md",
+        chrono::Local::now().format("%Y-%m-%d")
+    ));
+    let md = format!("{}\n\n---\n\n## The analyses{analyses}", report.trim());
+    let title = md
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('#')
+        .trim();
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    history::add_digest(
+        &tx,
+        &NewDigest {
+            kind: history::CHANNEL,
+            title: if title.is_empty() { name } else { title },
+            channel: Some(name),
+            markdown: &md,
+            worth: 0,
+            total: analyses.matches("\n### ").count(),
+            path: Some(&path),
+            created_at: None,
+        },
+    )?;
+    std::fs::write(&path, &md)?;
+    tx.commit()?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_digest_dir(conn: &Connection) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        db::set_value(conn, "digest_dir", dir.path().to_str().unwrap()).unwrap();
+        dir
+    }
+
+    fn analyzed(conn: &Connection, id: &str, relevance: i64, at: &str) {
+        db::upsert_channel(conn, "UC1", "One").unwrap();
+        conn.execute(
+            "INSERT INTO videos(id, channel_id, title, url, published, status, relevance, verdict, analysis, analyzed_at) \
+             VALUES(?1, 'UC1', ?1, 'u', '2026-01-01', 'done', ?2, 'fits', '## TL;DR\nx', ?3)",
+            rusqlite::params![id, relevance, at],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn each_digest_and_channel_report_is_kept_in_history_and_exported() {
+        let conn = db::memory();
+        let dir = with_digest_dir(&conn);
+        analyzed(&conn, "a", 4, "2026-02-01T00:00:00+00:00");
+        analyzed(&conn, "b", 1, "2026-02-01T00:00:01+00:00");
+
+        let first = write_digest(&conn).unwrap();
+        let path = first.path.clone().unwrap();
+        assert_eq!((first.worth, first.total), (1, 2));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first.markdown);
+
+        // Nothing new: no digest, no file, no history entry.
+        let none = write_digest(&conn).unwrap();
+        assert!(none.path.is_none());
+        assert_eq!(history::digests(&conn, 10).unwrap().len(), 1);
+
+        conn.execute(
+            "UPDATE settings SET value = '2026-01-01T00:00:00+00:00' WHERE key = 'digest_at'",
+            [],
+        )
+        .unwrap();
+        analyzed(&conn, "c", 5, "2026-03-01T00:00:00+00:00");
+        let second = write_digest(&conn).unwrap();
+        assert_eq!(second.total, 3, "everything since the reset point");
+
+        let report = write_channel_report(
+            &conn,
+            "T3 Chat!",
+            "# T3 Chat!, for you\n**Worth following?** yes",
+            "\n### One (u)\n### Two (u)\n",
+        )
+        .unwrap();
+        assert!(
+            report
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("channel-t3-chat-")
+        );
+        assert_eq!(report.parent().unwrap(), dir.path());
+
+        let all = history::digests(&conn, 10).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].kind, history::CHANNEL, "newest first");
+        assert_eq!(
+            (
+                all[0].channel.as_deref(),
+                all[0].title.as_str(),
+                all[0].total
+            ),
+            (Some("T3 Chat!"), "T3 Chat!, for you", 2)
+        );
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), all[0].markdown);
+        assert!(all[0].markdown.contains("\n## The analyses\n### One (u)"));
+        assert_eq!(all[1].total, 3);
+        assert_eq!(all[2].total, 2);
+        assert!(all[2].title.starts_with("tx digest · "));
+        assert_eq!(all[2].markdown, first.markdown);
+
+        // What was just written is already in the history, so importing the folder adds nothing.
+        assert_eq!(history::import_dir(&conn, dir.path()).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_digest_that_cant_be_exported_is_not_stored() {
+        let conn = db::memory();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("occupied");
+        std::fs::write(&file, "").unwrap();
+        db::set_value(&conn, "digest_dir", file.to_str().unwrap()).unwrap();
+        analyzed(&conn, "a", 4, "2026-02-01T00:00:00+00:00");
+        assert!(write_digest(&conn).is_err());
+        assert!(history::digests(&conn, 10).unwrap().is_empty());
+        assert!(
+            db::get_value(&conn, "digest_at").unwrap().is_none(),
+            "retried next time"
+        );
+    }
 
     fn analysis(advice: &str) -> AgentAnalysis {
         AgentAnalysis {

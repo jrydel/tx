@@ -13,7 +13,7 @@ use std::time::Instant;
 use tx_core::captions::{self, Transcript};
 use tx_core::db::{self, Db, Video};
 use tx_core::report::{self, AgentAnalysis};
-use tx_core::{agent, debrief, feeds, podcasts, ytdlp};
+use tx_core::{agent, debrief, feeds, history, library, podcasts, ytdlp};
 
 /// Most uploads one `tx run` screens; the rest wait for the next run.
 const PER_RUN: usize = 15;
@@ -28,8 +28,9 @@ pub struct Fetch {
     pub refresh: bool,
 }
 
-/// Transcript of a tx video or episode, or of any URL. Episodes use the transcript their feed
-/// publishes when there is one, and keep the feed's title, show name and length.
+/// Transcript of a tx video or episode, or of any URL, kept in tx's database. Episodes use what
+/// is stored, else the transcript their feed publishes when there is one, and keep the feed's
+/// title, show name and length.
 pub async fn transcript(
     video: Option<&Video>,
     url: &str,
@@ -37,16 +38,20 @@ pub async fn transcript(
     fetch: &Fetch,
     progress: &ytdlp::Progress,
 ) -> Result<Transcript> {
-    let cached = ytdlp::cache_path(url, None, false, model);
     let mut t = None;
-    if let Some(v) = video.filter(|v| v.transcript_url.is_some() && !cached.exists()) {
-        match podcasts::published_transcript(v).await {
-            Ok(Some(published)) => {
-                tokio::fs::write(&cached, serde_json::to_vec(&published)?).await?;
-                t = Some(published);
+    if let Some(v) = video.filter(|v| v.transcript_url.is_some()) {
+        if !fetch.refresh {
+            t = library::get(&db::connect()?, &v.id, None)?;
+        }
+        if t.is_none() {
+            match podcasts::published_transcript(v).await {
+                Ok(Some(published)) => {
+                    library::store(&db::connect()?, &v.id, "published", &published, None, None)?;
+                    t = Some(published);
+                }
+                Ok(None) => {}
+                Err(e) => log::warn!("published transcript failed, transcribing instead: {e:#}"),
             }
-            Ok(None) => {}
-            Err(e) => log::warn!("published transcript failed, transcribing instead: {e:#}"),
         }
     }
     let mut t = match t {
@@ -61,7 +66,6 @@ pub async fn transcript(
                 progress,
             )
             .await?
-            .0
         }
     };
     // An episode's audio URL tells yt-dlp nothing about it; the feed does.
@@ -157,6 +161,38 @@ async fn off_profile(v: &Video, b: &Batch) -> Result<Option<String>> {
     Ok((v["pass"] == true).then(|| v["reason"].as_str().unwrap_or("off-profile").to_string()))
 }
 
+/// Keep the review in the history, and as the latest of its video. A followed upload's failure
+/// is the job's (it is retried); a link's review is also on screen, so failing to keep it only
+/// warns.
+fn save_review(
+    job: &Job,
+    t: &Transcript,
+    a: &AgentAnalysis,
+    selected: &(PathBuf, Vec<String>),
+) -> Result<()> {
+    let conn = db::connect()?;
+    let model = history::model_label(&selected.0, &selected.1);
+    if let Some(v) = &job.video {
+        history::save(&conn, &v.id, a, t.duration, &model)?;
+        return Ok(());
+    }
+    let kept = library::video_id(&conn, &t.url)
+        .and_then(|id| match id {
+            Some(id) => Ok(Some(id)),
+            None => library::video_id(&conn, &job.url),
+        })
+        .and_then(|id| {
+            id.map(|id| history::save(&conn, &id, a, t.duration, &model))
+                .transpose()
+        });
+    match kept {
+        Ok(Some(true)) => {}
+        Ok(_) => log::warn!("{}: no stored video to keep the review with", job.url),
+        Err(e) => log::warn!("{}: keeping the review failed: {e:#}", job.url),
+    }
+    Ok(())
+}
+
 async fn process(i: usize, job: &Job, b: &Batch, live: &Live) -> Result<Reviewed> {
     if let Some(v) = job
         .video
@@ -180,17 +216,7 @@ async fn process(i: usize, job: &Job, b: &Batch, live: &Live) -> Result<Reviewed
     live.set(i, Stage::Analyzing(Instant::now()));
     let text = captions::render(&t, true);
     let a = review::analyze(&t, &text, &b.question, &b.profile, b.selected.clone()).await?;
-    if let Some(v) = &job.video {
-        let md = report::compose(&a)?;
-        db::save_analysis(
-            &db::connect()?,
-            &v.id,
-            a.relevance,
-            a.verdict.trim(),
-            &md,
-            t.duration,
-        )?;
-    }
+    save_review(job, &t, &a, &b.selected)?;
     live.set(
         i,
         Stage::Done {
@@ -532,25 +558,7 @@ pub async fn channel(reference: &str, top: usize, agent: Agent, jobs: usize) -> 
         print!("{report}");
     }
     println!();
-    let dir = report::digest_dir(&db::connect()?)?;
-    std::fs::create_dir_all(&dir)?;
-    let slug: String = name
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
-    let path = dir.join(format!(
-        "channel-{slug}-{}.md",
-        chrono::Local::now().format("%Y-%m-%d")
-    ));
-    std::fs::write(
-        &path,
-        format!("{}\n\n---\n\n## The analyses{analyses}", report.trim()),
-    )?;
+    let path = report::write_channel_report(&db::connect()?, &name, &report, &analyses)?;
     eprintln!(
         "\ntx: saved to {}\ntx: to follow it, run `tx onboard`, or ask your app: \"Use tx: follow {name}\"",
         path.display()

@@ -15,7 +15,7 @@ use tx_core::db::{self, Db};
 use tx_core::debrief;
 use tx_core::report::{self, AgentAnalysis};
 use tx_core::sessions::{self, Activity};
-use tx_core::{captions, feeds, learn, podcasts, tts, ytdlp};
+use tx_core::{captions, feeds, history, learn, library, podcasts, sync, tts, ytdlp};
 
 /// Transcript parts stay under typical MCP tool-output limits (~25k tokens).
 const PART_CHARS: usize = 60_000;
@@ -27,7 +27,9 @@ one. For a channel's or show's latest use get_profile, then recent_videos. Every
 results to the user with show_videos: without ids it is their brief for the last 7 days, with the debrief on top; pass ids \
 only to show specific videos. At the start of a conversation about tx, call status and guide the user to its next step; \
 while setup isn't finished, show the onboarding panel. When the user asks tx to learn who they are (or what they work on), \
-call learn_from_sessions, write the profile it asks for, save it with save_learned_profile and show it to them. The \
+call learn_from_sessions, write the profile it asks for, save it with save_learned_profile and show it to them. To find \
+what was said in the videos and episodes tx has stored, use search_transcripts, then get_stored_transcript (offline); \
+sync_transcripts stores the transcripts of followed channels' videos that are published as captions, with no AI. The \
 screen-videos skill has the full procedure and scoring rubric.";
 
 /// How long get_transcript waits for a transcription before telling the agent to come back; under
@@ -108,8 +110,30 @@ fn tools() -> Value {
             "file": { "type": "string", "description": "Path to a Google Takeout .zip or its subscriptions.csv, or a podcast app's .opml export" } } } },
         { "name": "check_new_videos", "description": "Check watched channels and podcasts for new uploads and list everything waiting for analysis. Podcast episodes include their show notes and whether a transcript is published.",
           "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "get_transcript", "description": "Timestamped transcript ([mm:ss] paragraphs) of a tx video or episode id, or any video URL (YouTube, X, Vimeo…). Long ones come in parts. Audio without captions or a published transcript is transcribed on this computer, which can take minutes: if it isn't ready, the reply says so and you call again later.",
+        { "name": "get_transcript", "description": "Timestamped transcript ([mm:ss] paragraphs) of a tx video or episode id, or any video URL (YouTube, X, Vimeo…). One tx has already stored is returned as saved, without fetching. Long ones come in parts. Audio without captions or a published transcript is transcribed on this computer, which can take minutes: if it isn't ready, the reply says so and you call again later.",
           "inputSchema": { "type": "object", "properties": { "video": { "type": "string", "description": "Video id or URL" }, "part": { "type": "integer", "minimum": 1, "default": 1 } }, "required": ["video"] } },
+        { "name": "search_transcripts", "description": "Search the text of every transcript tx has stored (followed channels' videos, podcast episodes, anything you have transcribed), offline. Returns the matching videos with a snippet each; read one with get_stored_transcript.",
+          "inputSchema": { "type": "object", "properties": {
+            "query": { "type": "string", "description": "Words or a phrase to find" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } }, "required": ["query"] },
+          "annotations": { "readOnlyHint": true, "openWorldHint": false } },
+        { "name": "get_stored_transcript", "description": "The transcript tx has stored for a video or episode id, exactly as saved. Strictly offline: it never fetches or transcribes anything; use get_transcript for that. Long ones come in parts.",
+          "inputSchema": { "type": "object", "properties": {
+            "video_id": video_id,
+            "variant": { "type": "string", "description": "Which stored version: captions, precise, timedout or published (a podcast's own transcript). Omit for the default: captions, then published, then any other" },
+            "part": { "type": "integer", "minimum": 1, "default": 1 } }, "required": ["video_id"] },
+          "annotations": { "readOnlyHint": true, "openWorldHint": false } },
+        { "name": "analysis_history", "description": "Every analysis tx has stored for a video or episode, newest first, so you can see how an earlier verdict and score compare with a redo.",
+          "inputSchema": { "type": "object", "properties": { "video_id": video_id }, "required": ["video_id"] },
+          "annotations": { "readOnlyHint": true, "openWorldHint": false } },
+        { "name": "list_digests", "description": "The digests tx has written, newest first, with their markdown.",
+          "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } } },
+          "annotations": { "readOnlyHint": true, "openWorldHint": false } },
+        { "name": "sync_transcripts", "description": "Store the published transcripts of followed channels' latest videos (captions) in tx so they can be searched and read offline. It checks YouTube but never runs AI, Whisper or Parakeet, and never analyzes anything.",
+          "inputSchema": { "type": "object", "properties": {
+            "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "How many videos at most" },
+            "channel": { "type": "string", "description": "Only this channel: its id or @handle (see list_channels); omit for everything followed" } } },
+          "annotations": { "readOnlyHint": false, "idempotentHint": true, "openWorldHint": true } },
         { "name": "save_analysis", "description": "Store your analysis of a video in tx (any video from check_new_videos, recent_videos or feed), so it shows in feed, show_videos and the digest and is never redone.",
           "inputSchema": { "type": "object", "required": ["video_id", "relevance", "verdict", "tldr", "takeaways", "watch"], "properties": {
             "video_id": video_id,
@@ -174,6 +198,34 @@ fn video_json(v: &db::Video) -> Value {
         j["transcript_published"] = json!(v.transcript_url.is_some());
     }
     j
+}
+
+/// One part of a long transcript: split at paragraph boundaries, with a note on how to ask for the
+/// next part (`call` is the tool call, without the part).
+fn page(text: &str, args: &Value, call: &str) -> String {
+    let mut offsets = vec![0];
+    let mut end = 0;
+    for para in text.split_inclusive("\n\n") {
+        let start = *offsets.last().unwrap();
+        if end > start && end - start + para.len() > PART_CHARS {
+            offsets.push(end);
+        }
+        end += para.len();
+    }
+    let n = offsets.len();
+    offsets.push(end);
+    let part = (args["part"].as_u64().unwrap_or(1) as usize).clamp(1, n);
+    let chunk = &text[offsets[part - 1]..offsets[part]];
+    if n == 1 {
+        chunk.to_owned()
+    } else if part == n {
+        format!("[Part {part} of {n}. End of transcript.]\n\n{chunk}")
+    } else {
+        format!(
+            "[Part {part} of {n}. Call {call} with part={} for more.]\n\n{chunk}",
+            part + 1
+        )
+    }
 }
 
 type Job = tokio::sync::watch::Receiver<Option<Result<Transcript, String>>>;
@@ -357,33 +409,74 @@ async fn call(db: &Db, name: &str, args: &Value) -> Result<String> {
             )?
         }
         "get_transcript" => {
-            let Some(t) = transcript(db, str_arg(args, "video")?).await? else {
-                return Ok("Still transcribing this one on the user's computer (long audio takes a few minutes). \
-                           Analyze other videos meanwhile, then call get_transcript again for it."
-                    .into());
-            };
-            let text = captions::render(&t, true);
-            // Split at paragraph boundaries.
-            let mut parts: Vec<String> = vec![String::new()];
-            for para in text.split_inclusive("\n\n") {
-                if parts.last().unwrap().len() + para.len() > PART_CHARS
-                    && !parts.last().unwrap().is_empty()
-                {
-                    parts.push(String::new());
+            let video = str_arg(args, "video")?;
+            let stored = library::text(&db.lock().unwrap(), video, None)?;
+            let text = match stored {
+                Some(stored) => stored,
+                None => {
+                    let Some(t) = transcript(db, video).await? else {
+                        return Ok("Still transcribing this one on the user's computer (long audio takes a few minutes). \
+                                   Analyze other videos meanwhile, then call get_transcript again for it."
+                            .into());
+                    };
+                    captions::render(&t, true)
                 }
-                parts.last_mut().unwrap().push_str(para);
-            }
-            let n = parts.len();
-            let part = (args["part"].as_u64().unwrap_or(1) as usize).clamp(1, n);
-            let note = if n > 1 {
-                format!(
-                    "[Part {part} of {n}. Call get_transcript with part={} for more.]\n\n",
-                    (part % n) + 1
-                )
-            } else {
-                String::new()
             };
-            format!("{note}{}", parts.swap_remove(part - 1))
+            page(&text, args, "get_transcript")
+        }
+        "get_stored_transcript" => {
+            let id = str_arg(args, "video_id")?;
+            let variant = args["variant"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let conn = db.lock().unwrap();
+            let Some(text) = library::text(&conn, id, variant)? else {
+                let mut have = Vec::new();
+                for v in ["captions", "precise", "timedout", "published"] {
+                    if library::has(&conn, id, v)? {
+                        have.push(v);
+                    }
+                }
+                bail!(
+                    "no stored {}transcript for {id}{}; use get_transcript to fetch or make one",
+                    variant.map_or(String::new(), |v| format!("{v} ")),
+                    if have.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (stored: {})", have.join(", "))
+                    }
+                );
+            };
+            drop(conn);
+            let call = match variant {
+                Some(v) => format!("get_stored_transcript with video_id={id:?}, variant={v:?}"),
+                None => format!("get_stored_transcript with video_id={id:?}"),
+            };
+            page(&text, args, &call)
+        }
+        "search_transcripts" => {
+            let limit = args["limit"].as_i64().unwrap_or(10).clamp(1, 50);
+            let hits = library::search(&db.lock().unwrap(), str_arg(args, "query")?, limit)?;
+            serde_json::to_string_pretty(&hits)?
+        }
+        "analysis_history" => {
+            let list = history::analyses(&db.lock().unwrap(), str_arg(args, "video_id")?)?;
+            serde_json::to_string_pretty(&list)?
+        }
+        "list_digests" => {
+            let limit = args["limit"].as_i64().unwrap_or(10).clamp(1, 50);
+            let list = history::digests(&db.lock().unwrap(), limit)?;
+            serde_json::to_string_pretty(&list)?
+        }
+        "sync_transcripts" => {
+            let limit = args["limit"].as_u64().map_or(50, |n| n.clamp(1, 500)) as usize;
+            let channel = args["channel"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let summary = sync::collect(db, limit, channel).await?;
+            serde_json::to_string_pretty(&summary)?
         }
         "save_analysis" => {
             let id = str_arg(args, "video_id")?;
@@ -392,16 +485,12 @@ async fn call(db: &Db, name: &str, args: &Value) -> Result<String> {
             let md = report::compose(&a)?;
             let v = db::video(&db.lock().unwrap(), id)?
                 .with_context(|| format!("no video {id} in tx"))?;
-            // YouTube's feed has no lengths; the transcript does. Podcast feeds list them.
+            // YouTube's feed has no lengths; a stored transcript does (looked up locally: reading
+            // the transcript for the analysis stored it). Podcast feeds list them.
             let duration = if v.duration.is_some() || v.podcast {
                 None
             } else {
-                let model = db::get_settings(&db.lock().unwrap())?.model;
-                let silent: ytdlp::Progress = Box::new(|_| {});
-                ytdlp::load(&v.url, None, false, &model, false, &silent)
-                    .await
-                    .ok()
-                    .and_then(|(t, _)| t.duration)
+                library::get(&db.lock().unwrap(), id, None)?.and_then(|t| t.duration)
             };
             if !db::save_analysis(
                 &db.lock().unwrap(),
@@ -931,4 +1020,33 @@ pub async fn serve() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_transcripts_come_in_parts_at_paragraph_boundaries() {
+        let para = format!("{}\n\n", "x".repeat(PART_CHARS / 2 - 10));
+        let text = para.repeat(5);
+        let first = page(
+            &text,
+            &json!({}),
+            "get_stored_transcript with video_id=\"a\"",
+        );
+        assert!(first.starts_with(
+            "[Part 1 of 3. Call get_stored_transcript with video_id=\"a\" with part=2"
+        ));
+        let middle = page(&text, &json!({ "part": 2 }), "c");
+        let last = page(&text, &json!({ "part": 3 }), "c");
+        assert!(last.starts_with("[Part 3 of 3. End of transcript."));
+        let joined: String = [&first, &middle, &last]
+            .iter()
+            .map(|p| p.split_once("\n\n").unwrap().1)
+            .collect();
+        assert_eq!(joined, text);
+        // A short one has no note and is returned whole.
+        assert_eq!(page("short\n\n", &json!({ "part": 9 }), "c"), "short\n\n");
+    }
 }

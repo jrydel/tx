@@ -10,6 +10,7 @@ use tx_core::{agent, captions, db, paths, precise, report, ytdlp};
 mod agents;
 mod guide;
 mod learn;
+mod library;
 mod live;
 mod mcp;
 mod onboard;
@@ -223,6 +224,8 @@ enum ReviewColor {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Library(library::Command),
     /// Set tx up step by step: your AI apps, what you want to learn, what to follow, a daily brief
     Onboard,
     /// Start over as a new user: forget your profile and what you follow, turn off the daily brief
@@ -393,6 +396,7 @@ async fn run(cli: Cli) -> Result<i32> {
     }
     let precise_cfg = PreciseCfg::from_cli(&cli);
     match cli.command {
+        Some(Command::Library(command)) => return library::run(command).await,
         Some(Command::Reset { all, yes }) => {
             onboard::reset(all, yes)?;
             return Ok(0);
@@ -632,16 +636,12 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         return Ok(0);
     };
-    let (t, cache_path, text) = if let Some(cfg) = &precise_cfg {
+    let (t, text) = if let Some(cfg) = &precise_cfg {
         let report = cfg.run(&url).await?;
-        (
-            report.transcript(true),
-            paths::cache_dir().join(format!("precise-{}.json", report.id)),
-            report.render(!cli.no_timestamps),
-        )
+        (report.transcript(true), report.render(!cli.no_timestamps))
     } else {
         let progress: ytdlp::Progress = Box::new(|m| eprintln!("tx: {m}"));
-        let (t, cache_path) = ytdlp::load(
+        let t = ytdlp::load(
             &url,
             cli.lang.as_deref(),
             cli.whisper,
@@ -651,15 +651,12 @@ async fn run(cli: Cli) -> Result<i32> {
         )
         .await?;
         let text = captions::render(&t, !cli.no_timestamps);
-        (t, cache_path, text)
+        (t, text)
     };
 
     if let Some(question) = cli.review {
         eprintln!("tx: transcript ready, reviewing with your agent…");
-        let selected = agents::Selection::resolve(cli.agent.as_ref(), false)?;
-        let profile = db::profile(&db::connect()?)?;
-        let analysis = review::analyze(&t, &text, &question, &profile, selected).await?;
-        print_review(&t, &analysis, cli.color)?;
+        library::analyze(&t, &text, &question, cli.agent.as_ref(), cli.color).await?;
         return Ok(0);
     }
 
@@ -688,13 +685,13 @@ async fn run(cli: Cli) -> Result<i32> {
         return Ok(0);
     }
     if cli.chat {
-        let md = cache_path.with_extension("md");
-        std::fs::write(&md, &text)?;
+        let md = tempfile::Builder::new().suffix(".md").tempfile()?;
+        std::fs::write(md.path(), &text)?;
         let (program, args) = agents::Selection::resolve(cli.agent.as_ref(), true)?;
         let prompt = format!(
             "Read the transcript of the video \"{}\" at {}. Reply with a 5-bullet summary, then answer my questions from it, citing [mm:ss] timestamps.",
             t.title,
-            md.display()
+            md.path().display()
         );
         let status = std::process::Command::new(program)
             .args(args)
