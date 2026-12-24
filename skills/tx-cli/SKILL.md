@@ -12,6 +12,17 @@ Use the installed `tx` executable directly. No MCP connection, browser or direct
 - `tx list --videos --json` lists stored transcripts and variants. Filter large results locally. `tx search 'literal phrase' --limit 10 --json` finds passages. `tx transcript VIDEO_ID --json` returns `text`, `segs` (seconds), `url`, `source` and the selected `variant`. Add `--variant captions` to require captions. For a requested export use `tx export VIDEO_ID --format jsonl` or `--json` for an array.
 - `tx history VIDEO_ID --json`, `tx feed --min-relevance 3 --json`, `tx digests --limit 3 --json` and `tx debrief --json` read saved work. `tx digest` creates a new digest, not a lookup.
 
+## Answer questions from the library
+
+`tx search` matches one literal phrase, so a single empty result proves nothing.
+
+- Try several short wordings and synonyms, one to three words each. For questions in another language, such as Czech, also search the English terms; most transcripts are English.
+- Automatic captions mishear names ("Soal Labs" becomes "Sol.Labs"). Search spelling variants, and check video titles in `tx list --videos --json` as well as the text.
+- Open the promising videos with `tx transcript VIDEO_ID --json` and read the segments around each hit before drawing a conclusion. A hit alone can be a question, a joke or a view the speaker rejects.
+- For counts or questions across the whole library, run `tx export --format jsonl` once into a temporary file outside any repository, filter it with `rg` or `jq`, then delete it. Do not start one process per video.
+- Copy video IDs and start times from the output; never retype them from memory. Link as `https://www.youtube.com/watch?v=VIDEO_ID&t=SECONDSs`.
+- Say what you searched when nothing was found. Prefer newer videos when speakers disagree about fast-moving tools, and give the date.
+
 ## Change subscriptions and refresh
 
 - On request, `tx follow '@handle' --json` (or channel/feed URL), `tx unfollow CHANNEL_ID --json` (or handle/YouTube channel URL). Unfollow retains saved material. Verify with `tx list --json`. Following does not sync.
