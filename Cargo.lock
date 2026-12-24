@@ -3279,6 +3279,7 @@ dependencies = [
  "dirs",
  "log",
  "notify-rust",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

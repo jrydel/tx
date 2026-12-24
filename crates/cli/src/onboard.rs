@@ -273,13 +273,19 @@ fn count(n: usize, word: &str) -> String {
 
 /// Start over: forget the profile and what's followed, and turn off the daily brief, so the next
 /// `tx` runs setup again. With `all`, also delete every analysis, digest and cached transcript.
-pub fn reset(all: bool, yes: bool) -> Result<()> {
+/// With `json` nothing is asked (it needs `yes`) and stdout holds only the JSON result.
+pub fn reset(all: bool, yes: bool, json: bool) -> Result<()> {
     let what = if all {
         "your profile, what you follow, the daily brief, and every analysis, digest and cached transcript"
     } else {
         "your profile, what you follow and the daily brief (analyses and transcripts are kept)"
     };
-    println!("This resets {what}.");
+    if json && !yes {
+        bail!("--json never asks: pass --yes to reset {what}");
+    }
+    if !json {
+        println!("This resets {what}.");
+    }
     if !yes {
         if !std::io::stdin().is_terminal() {
             bail!("run it in a terminal to confirm, or pass --yes");
@@ -292,17 +298,22 @@ pub fn reset(all: bool, yes: bool) -> Result<()> {
             return Ok(());
         }
     }
-    if schedule::scheduled() {
+    let daily_brief_removed = schedule::scheduled();
+    if daily_brief_removed {
         schedule::uninstall()?;
     }
     let data = tx_core::paths::data_dir();
     if all {
         // Tools tx downloaded (yt-dlp, whisper models) stay; they're not your data.
+        let removed = |result: std::io::Result<()>| match result {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        };
         for f in ["tx.db", "tx.db-wal", "tx.db-shm"] {
-            let _ = std::fs::remove_file(data.join(f));
+            removed(std::fs::remove_file(data.join(f)))?;
         }
-        let _ = std::fs::remove_dir_all(data.join("digests"));
-        let _ = std::fs::remove_dir_all(tx_core::paths::cache_dir());
+        removed(std::fs::remove_dir_all(data.join("digests")))?;
+        removed(std::fs::remove_dir_all(tx_core::paths::cache_dir()))?;
     } else {
         let conn = db::connect()?;
         let mut s = db::get_settings(&conn)?;
@@ -310,6 +321,16 @@ pub fn reset(all: bool, yes: bool) -> Result<()> {
         db::save_settings(&conn, &s)?;
         db::forget_learned(&conn)?;
         conn.execute("UPDATE channels SET enabled = 0, enabled_at = NULL", [])?;
+    }
+    if json {
+        return crate::output::json(&serde_json::json!({
+            "reset": true,
+            "all": all,
+            "daily_brief_removed": daily_brief_removed,
+            "profile_cleared": true,
+            "follows_cleared": true,
+            "history_deleted": all,
+        }));
     }
     println!(
         "{} Reset. Run {} to set it up again.",
@@ -385,7 +406,7 @@ pub async fn run() -> Result<()> {
             println!("  {} checking for uploads failed: {e:#}", style("✗").red());
         }
         db::queue_first_brief(&db.lock().unwrap(), 1)?;
-        crate::pipeline::screen(agent, 3).await?;
+        crate::pipeline::screen(agent, 3, false).await?;
     }
     Ok(())
 }
@@ -431,7 +452,7 @@ fn connect_apps(theme: &ColorfulTheme) -> Result<Vec<&'static str>> {
         .interact()?;
     let mut connected = vec![];
     for i in picked {
-        match agents::setup(apps[i].0) {
+        match agents::setup(apps[i].0, false) {
             Ok(()) => connected.push(apps[i].1),
             Err(e) => println!("  {} {}: {e:#}", style("✗").red(), apps[i].2),
         }
@@ -456,7 +477,7 @@ async fn about(theme: &ColorfulTheme, db: &Db) -> Result<()> {
             dry_run: false,
             yes: false,
         };
-        if let Err(e) = crate::learn::run(theme, options).await {
+        if let Err(e) = crate::learn::run(theme, options, false).await {
             println!("  {} {e:#}", style("✗").red());
         }
         note("Anything to add in your own words, e.g. what you want to learn? Leave it empty to skip.");

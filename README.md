@@ -99,7 +99,7 @@ cat video-notes.md
 
 The note is saved in your terminal's current folder. `>` replaces an existing file with that name, so choose a new filename for each video you want to keep. The commands above also work in PowerShell.
 
-Review the generated note before moving it into your knowledge base. **tx does not automatically add it to a memory system.** A single-link review also does not follow the channel or add an analysis to your daily brief.
+Review the generated note before moving it into your knowledge base. **tx does not automatically add it to a memory system.** A single-link review is saved in tx without following the channel.
 
 ## Recommended workflow
 
@@ -118,7 +118,7 @@ Check a learned profile with `tx learn --show`. Correct your own description thr
 
 | Situation | Use | What happens to the result |
 | --- | --- | --- |
-| Someone sends you a video | `tx "URL" -q` | Prints a review; does not follow its channel or add it to your brief |
+| Someone sends you a video | `tx "URL" -q` | Prints and saves a review without following the channel |
 | You have several tabs to triage | `tx "URL1" "URL2" "URL3" -q` | Reviews concurrently, then prints each review in input order |
 | You are deciding whether to follow a YouTube channel | `tx channel @t3dotgg --top 5` | Prints and saves a channel report; does not follow the channel |
 | You want a reusable note | `tx "URL" -a "Explain the technique with timestamps and the source URL" > note.md` | Saves the answer in your current folder; overwrites that filename if it exists |
@@ -165,6 +165,35 @@ the video ID and structured cues. These commands work offline.
 `tx analyze VIDEO_ID -g codex` explicitly sends the stored transcript for review. `--question` changes
 what to review. `tx history VIDEO_ID` shows saved reviews, newest first. Reviewing again doesn't
 erase the previous result. The brief uses the latest review.
+
+## CLI automation and OMP
+
+Use `tx COMMAND --json` or `tx --json COMMAND` for one JSON value on stdout. Diagnostics go to stderr. Check the exit code: errors return a nonzero status with an `error` object or a partial batch with failure details. Empty lists are `[]`. Plain terminal output remains the default.
+
+```sh
+tx status --json
+tx list --all --json                     # includes inactive subscriptions
+tx follow @warpdotdev --json
+tx sync --channel @warpdotdev --limit 20 --json  # captions only
+tx recent --channel @warpdotdev --json
+tx list --videos --json                  # stored videos and variants
+tx transcript VIDEO_ID --json            # text, timed segs, source and variant
+tx search 'agent orchestration' --json
+tx history VIDEO_ID --json
+tx digests --limit 3 --json              # read existing briefs and reports
+tx unfollow @warpdotdev --json           # keeps transcripts and reviews
+```
+
+`unfollow` accepts multiple handles, exact channel IDs or YouTube channel URLs. One unknown or ambiguous reference cancels the whole change. `changed: false` means the channel was already inactive. `export --json` streams one array; use `--format jsonl` without `--json` for one record per line.
+
+`profile`, `import`, `podcasts`, `check` (`--offline` for the local queue), `feed`, `save-analysis`, `skip`, `pass` and `debrief` expose screening without an MCP client. `save-analysis VIDEO_ID --model NAME` and `debrief --save` read JSON on stdin. `tx --json` returns status, `onboard --json` returns onboarding state without prompting, and interactive chat needs `-a QUESTION` instead of `-c` for JSON. `tx mcp` keeps its JSON-RPC protocol and interactive views.
+
+To let OMP use the CLI directly, install [the tx-cli skill](skills/tx-cli/SKILL.md) from the repository root, then start a new session:
+
+```sh
+mkdir -p "$HOME/.agents/skills"
+ln -s "$PWD/skills/tx-cli" "$HOME/.agents/skills/tx-cli"
+```
 
 ## Terminal reference
 
@@ -234,7 +263,7 @@ tx URL --precise                    # captions + Parakeet, your agent settles th
 tx URL --precise --speakers         # also label who speaks: "[02:10] S2: …"
 tx URL --precise --sources captions,parakeet,whisper -m large-v3-turbo
 tx URL --precise --no-adjudicate    # no agent: the Parakeet wording wherever the sources disagree
-tx URL --precise --json out.json --dump-dir out/
+tx URL --precise --json-file out.json --dump-dir out/
 ```
 
 `--precise` makes several independent transcripts of the same audio and compares them word by word:
@@ -246,7 +275,7 @@ tx URL --precise --json out.json --dump-dir out/
 
 The transcript prints like any other (`-T` omits timestamps); `-q`, `-a` and `-c` work on it. Each source's words are cached separately in SQLite, so running again with another agent or without `--no-adjudicate` does not repeat Parakeet or Whisper; `-r` refreshes them.
 
-`--json FILE` writes every word with `start`, `end`, `conf` (when the source has one), `speaker` and `status` (`agree`, `majority`, `single`, `adjudicated` or `unresolved`), the agent's decisions (options by source, the chosen text, whether it was accepted) and counts. `--dump-dir DIR` writes one plain-text file per source, the combination before the agent (`<id>.combined-noadj.txt`), the final text (`<id>.final.txt`) and the JSON, for comparing against a reference. With several links, `--precise` prints one transcript after another (no `-q`, `-a`, `-c` or `--json`).
+`--json-file FILE` (formerly `--json FILE`, still accepted) writes every word with `start`, `end`, `conf` (when the source has one), `speaker` and `status` (`agree`, `majority`, `single`, `adjudicated` or `unresolved`), the agent's decisions (options by source, the chosen text, whether it was accepted) and counts. `--dump-dir DIR` writes one plain-text file per source, the combination before the agent (`<id>.combined-noadj.txt`), the final text (`<id>.final.txt`) and the JSON, for comparing against a reference. With several links, `--precise` prints one transcript after another (no `-q`, `-a`, `-c` or `--json-file`). Use `--json` at the end for JSON on stdout.
 
 ### Colors, caching, and waiting
 

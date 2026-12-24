@@ -177,27 +177,53 @@ pub fn has(conn: &Connection, id: &str, variant: &str) -> Result<bool> {
         .exists([id, variant])?)
 }
 
-fn read(
+fn read<T>(
     conn: &Connection,
     id: &str,
     variant: Option<&str>,
     column: &str,
-) -> Result<Option<String>> {
+    decode: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>> {
     Ok(conn.prepare_cached(&format!(
         "SELECT {column} FROM transcripts WHERE video_id=?1 AND (?2 IS NULL OR variant=?2)
          ORDER BY CASE variant WHEN 'captions' THEN 0 WHEN 'published' THEN 1 WHEN 'timedout' THEN 3 ELSE 2 END,
                   saved_at DESC,id DESC LIMIT 1"
-    ))?.query_row(params![id,variant], |r| r.get(0)).optional()?)
+    ))?.query_row(params![id,variant], decode).optional()?)
 }
 
 pub fn get(conn: &Connection, id: &str, variant: Option<&str>) -> Result<Option<Transcript>> {
-    read(conn, id, variant, "transcript")?
+    read(conn, id, variant, "transcript", |r| r.get::<_, String>(0))?
         .map(|s| Ok(serde_json::from_str(&s)?))
         .transpose()
 }
 
 pub fn text(conn: &Connection, id: &str, variant: Option<&str>) -> Result<Option<String>> {
-    read(conn, id, variant, "body")
+    read(conn, id, variant, "body", |r| r.get(0))
+}
+
+#[derive(Serialize)]
+pub struct Stored {
+    pub video_id: String,
+    pub variant: String,
+    pub text: String,
+    #[serde(flatten)]
+    pub transcript: Transcript,
+}
+
+/// Read all parts from the same row, even when another process refreshes the transcript.
+pub fn stored(conn: &Connection, id: &str, variant: Option<&str>) -> Result<Option<Stored>> {
+    read(conn, id, variant, "variant,body,transcript", |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))
+    })?
+    .map(|(variant, text, encoded)| {
+        Ok(Stored {
+            video_id: id.to_owned(),
+            variant,
+            text,
+            transcript: serde_json::from_str(&encoded)?,
+        })
+    })
+    .transpose()
 }
 
 #[derive(Serialize)]
