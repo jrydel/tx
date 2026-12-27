@@ -209,13 +209,23 @@ fn transcript(url: &str, info: &Value, (segs, source): (Vec<Seg>, String)) -> Tr
     }
 }
 
-/// Sync never downloads audio, runs local models or asks an agent.
-pub async fn captions_only(url: &str) -> Result<Option<Transcript>> {
+/// Exact upload time (RFC 3339) from a video's metadata.
+pub(crate) fn upload_time(info: &Value) -> Option<String> {
+    let t = info["timestamp"]
+        .as_i64()
+        .or(info["release_timestamp"].as_i64())?;
+    Some(DateTime::from_timestamp(t, 0)?.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+}
+
+/// The video's metadata, and its captions if it has any. Sync never downloads audio, runs local
+/// models or asks an agent.
+pub async fn captions_only(url: &str) -> Result<(Value, Result<Option<Transcript>>)> {
     let silent: Progress = Box::new(|_| {});
     let (info, _) = info(url, &silent).await?;
-    Ok(captions(&info, None)
-        .await?
-        .map(|track| transcript(url, &info, track)))
+    let found = captions(&info, None)
+        .await
+        .map(|track| track.map(|track| transcript(url, &info, track)));
+    Ok((info, found))
 }
 
 pub async fn load(

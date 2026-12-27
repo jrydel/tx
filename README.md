@@ -144,8 +144,10 @@ tx follow @Fireship @aiDotEngineer
 tx list
 tx sync                       # newest 50 uploads per followed YouTube channel
 tx sync --channel @Fireship --limit 100
-tx list --videos              # saved video IDs and transcript variants
+tx list --videos              # saved video IDs, transcript variants and upload dates
 tx search "agent orchestration"
+tx search "agent orchestration" --since 2026-06-01
+tx dates                      # look up missing upload dates of saved videos
 tx transcript VIDEO_ID
 tx export --format markdown > library.md
 tx export VIDEO_ID --format jsonl > video.jsonl
@@ -156,6 +158,10 @@ It keeps older videos, skips saved captions, reports missing tracks separately f
 missing tracks again when they're in the requested window. Podcasts use the existing feed workflow.
 Following is shared with `tx run` and MCP: if you've opted into a scheduled brief, that separate
 schedule still screens new uploads. Following a channel doesn't schedule a brief or analyze its backlog.
+
+Sync saves the upload date along with the captions. Videos synced by tx 0.20 and older may lack one:
+`tx dates` looks up at most 250 per run, one at a time, and can be stopped and run again.
+`--since` leaves out videos without a date.
 
 Search matches a literal phrase across all stored versions. Reading and exporting prefer default
 captions; pass `--variant precise` (or another variant from `tx list --videos`) for a specific version.
@@ -176,7 +182,7 @@ tx list --all --json                     # includes inactive subscriptions
 tx follow @warpdotdev --json
 tx sync --channel @warpdotdev --limit 20 --json  # captions only
 tx recent --channel @warpdotdev --json
-tx list --videos --json                  # stored videos and variants
+tx list --videos --json                  # stored videos, variants and upload dates
 tx transcript VIDEO_ID --json            # text, timed segs, source and variant
 tx search 'agent orchestration' --json
 tx history VIDEO_ID --json

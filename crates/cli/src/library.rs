@@ -1,6 +1,7 @@
 //! The local library: only `analyze` asks an agent. Export writes to stdout.
 use crate::{ReviewColor, agents, output, page, print_review, review};
 use anyhow::{Context, Result, bail, ensure};
+use chrono::NaiveDate;
 use clap::{Subcommand, ValueEnum};
 use serde::Serialize;
 use std::io::{BufWriter, Write};
@@ -30,6 +31,9 @@ pub enum Command {
         /// Also list imported channels you do not follow
         #[arg(long, conflicts_with = "videos")]
         all: bool,
+        /// Only videos uploaded on or after this day (YYYY-MM-DD, UTC); leaves out undated ones
+        #[arg(long, requires = "videos", value_name = "DATE")]
+        since: Option<NaiveDate>,
     },
     /// Collect missing YouTube captions. Never downloads audio or calls an AI agent
     Sync {
@@ -39,6 +43,12 @@ pub enum Command {
         /// Only this followed channel (@handle or channel id)
         #[arg(long)]
         channel: Option<String>,
+    },
+    /// Look up missing upload dates of saved YouTube videos, one at a time. Safe to stop and rerun
+    Dates {
+        /// Look up at most this many videos
+        #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u16).range(1..))]
+        limit: u16,
     },
     /// Read a stored transcript offline (prefers captions)
     Transcript {
@@ -51,6 +61,9 @@ pub enum Command {
     /// Find a literal phrase in stored transcripts, including alternate versions
     Search {
         query: String,
+        /// Only videos uploaded on or after this day (YYYY-MM-DD, UTC); leaves out undated ones
+        #[arg(long, value_name = "DATE")]
+        since: Option<NaiveDate>,
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..=500))]
         limit: u16,
     },
@@ -184,7 +197,14 @@ struct VideoEntry {
     video_id: String,
     channel: String,
     title: String,
+    /// RFC 3339 upload time; empty when unknown.
+    published: String,
     variants: Vec<String>,
+}
+
+/// The day of an RFC 3339 upload time, for terminal output.
+fn day(published: &str) -> &str {
+    published.get(..10).unwrap_or("no date")
 }
 
 /// The channel a reference names, among all the channels tx knows (followed or not). Offline.
@@ -365,7 +385,9 @@ pub async fn run(command: Command, json: bool) -> Result<i32> {
                 }
             }
         }
-        Command::List { videos: false, all } => {
+        Command::List {
+            videos: false, all, ..
+        } => {
             let channels: Vec<_> = db::channels(&conn)?
                 .into_iter()
                 .filter(|c| all || c.enabled)
@@ -387,12 +409,17 @@ pub async fn run(command: Command, json: bool) -> Result<i32> {
                 }
             }
         }
-        Command::List { videos: true, .. } => {
+        Command::List {
+            videos: true,
+            since,
+            ..
+        } => {
             let mut out = BufWriter::new(std::io::stdout().lock());
-            let mut stmt = conn.prepare("SELECT v.id,c.title,v.title,group_concat(t.variant, ', ' ORDER BY t.variant)
+            let mut stmt = conn.prepare("SELECT v.id,c.title,v.title,group_concat(t.variant, ', ' ORDER BY t.variant),v.published
                 FROM videos v JOIN channels c ON v.channel_id=c.id JOIN transcripts t ON t.video_id=v.id
+                WHERE ?1 IS NULL OR date(v.published)>=?1
                 GROUP BY v.id ORDER BY c.title COLLATE NOCASE,v.published DESC,v.id")?;
-            let mut rows = stmt.query([])?;
+            let mut rows = stmt.query([since.map(|d| d.to_string())])?;
             if json {
                 return write_array(&mut out, |array| {
                     while let Some(row) = rows.next()? {
@@ -406,6 +433,7 @@ pub async fn run(command: Command, json: bool) -> Result<i32> {
                                 .split(", ")
                                 .map(String::from)
                                 .collect(),
+                            published: row.get(4)?,
                         })?;
                     }
                     Ok(())
@@ -414,11 +442,12 @@ pub async fn run(command: Command, json: bool) -> Result<i32> {
                 while let Some(row) = rows.next()? {
                     writeln!(
                         out,
-                        "{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}",
                         row.get_ref(0)?.as_str()?,
                         row.get_ref(1)?.as_str()?,
                         row.get_ref(2)?.as_str()?,
-                        row.get_ref(3)?.as_str()?
+                        row.get_ref(3)?.as_str()?,
+                        day(row.get_ref(4)?.as_str()?)
                     )?;
                 }
                 out.flush()?;
@@ -444,6 +473,21 @@ pub async fn run(command: Command, json: bool) -> Result<i32> {
             }
             return Ok(i32::from(!summary.errors.is_empty()));
         }
+        Command::Dates { limit } => {
+            let result = sync::fill_dates(&Mutex::new(conn), usize::from(limit)).await?;
+            if json {
+                output::json(&result)?;
+            } else {
+                println!(
+                    "{} dates saved, {} videos still without one",
+                    result.dated, result.remaining
+                );
+            }
+            for error in &result.errors {
+                eprintln!("tx: {error}");
+            }
+            return Ok(i32::from(!result.errors.is_empty()));
+        }
         Command::Transcript { video_id, variant } => {
             if json {
                 let stored =
@@ -457,15 +501,20 @@ pub async fn run(command: Command, json: bool) -> Result<i32> {
             })?;
             page(&text)?;
         }
-        Command::Search { query, limit } => {
-            let hits = library::search(&conn, &query, limit.into())?;
+        Command::Search {
+            query,
+            since,
+            limit,
+        } => {
+            let hits = library::search(&conn, &query, since, limit.into())?;
             if json {
                 return output::json(&hits).map(|()| 0);
             }
             for hit in hits {
                 println!(
-                    "{} · {} · {} ({})\n  {}\n",
+                    "{} · {} · {} · {} ({})\n  {}\n",
                     hit.video_id,
+                    day(&hit.published),
                     hit.channel,
                     hit.title,
                     hit.variant,
