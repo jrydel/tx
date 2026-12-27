@@ -315,6 +315,8 @@ pub(crate) async fn feed_dates(channel_id: &str) -> Option<HashMap<String, Strin
 /// A video's exact upload time, for ones the feed doesn't list.
 pub(crate) async fn published_at(video_id: &str) -> Result<String> {
     let info = ytdlp::json(vec![
+        // Only playable formats need a JS runtime; solving for them takes most of the lookup.
+        "--no-js-runtimes".into(),
         "-J".into(),
         "--skip-download".into(),
         "--no-playlist".into(),
