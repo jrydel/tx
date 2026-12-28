@@ -432,7 +432,7 @@ pub fn queue_first_brief(conn: &Connection, per_channel: i64) -> Result<usize> {
 pub fn pending(conn: &Connection) -> Result<Vec<Video>> {
     let sql = format!(
         "SELECT {VIDEO_COLS} FROM videos v JOIN channels c ON c.id = v.channel_id \
-         WHERE v.status IN ('queued', 'working') OR (v.status = 'error' AND v.attempts < ?1) ORDER BY v.published"
+         WHERE c.enabled = 1 AND (v.status IN ('queued', 'working') OR (v.status = 'error' AND v.attempts < ?1)) ORDER BY v.published"
     );
     let rows = conn
         .prepare(&sql)?
@@ -555,6 +555,7 @@ mod tests {
     fn failed_videos_retry_until_max_attempts_and_analyses_leave_the_queue() {
         let conn = memory();
         seed(&conn);
+        set_enabled(&conn, "UC1", true).unwrap();
         assert_eq!(ids(pending(&conn).unwrap()), ["c"]);
         for _ in 0..MAX_ATTEMPTS - 1 {
             assert!(mark_failed(&conn, "c", "no transcript").unwrap());
@@ -571,6 +572,20 @@ mod tests {
         assert_eq!(ids(done.clone()), ["c"], "score clamped to 5");
         assert!(done[0].error.is_none(), "error cleared");
         assert!(!save_analysis(&conn, "nope", 3, "", "", None).unwrap());
+    }
+
+    #[test]
+    fn unfollow_pauses_queued_and_failed_reviews_without_losing_them() {
+        let conn = memory();
+        seed(&conn);
+        set_enabled(&conn, "UC1", true).unwrap();
+        mark_failed(&conn, "d", "missing captions").unwrap();
+        assert_eq!(ids(pending(&conn).unwrap()), ["c", "d"]);
+        set_enabled(&conn, "UC1", false).unwrap();
+        assert!(pending(&conn).unwrap().is_empty());
+        assert_eq!(ids(analyzed(&conn, None, 0, 10).unwrap()), ["a", "b"]);
+        set_enabled(&conn, "UC1", true).unwrap();
+        assert_eq!(ids(pending(&conn).unwrap()), ["c", "d"]);
     }
 
     #[test]

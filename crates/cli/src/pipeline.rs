@@ -6,6 +6,7 @@ use crate::agents::Agent;
 use crate::live::{Live, Stage};
 use crate::review;
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -275,6 +276,130 @@ pub async fn run_jobs(jobs: Vec<Job>, b: Batch, worth: i64) -> Vec<Result<Review
         .collect()
 }
 
+/// What a job was, kept for `--json` once the batch has consumed it.
+struct Meta {
+    /// tx's id for a followed upload.
+    id: Option<String>,
+    url: String,
+    title: String,
+    source: String,
+    /// Why the agent picked it (`tx channel`).
+    why: Option<String>,
+}
+
+impl Meta {
+    fn of(job: &Job, why: Option<String>) -> Meta {
+        Meta {
+            id: job.video.as_ref().map(|v| v.id.clone()),
+            url: job.url.clone(),
+            title: job.title.clone(),
+            source: job.source.clone(),
+            why,
+        }
+    }
+}
+
+/// One video's outcome in `--json`.
+#[derive(Serialize)]
+struct VideoOut<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    url: &'a str,
+    title: &'a str,
+    /// Channel or show.
+    source: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<&'a str>,
+    /// `analyzed`, `passed` (an episode whose show notes clearly don't fit) or `failed`.
+    status: &'static str,
+    /// Where the transcript came from, e.g. "captions en (auto)" or "whisper small (en)".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript_source: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analysis: Option<&'a AgentAnalysis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// The batch's results, one per job in the jobs' order.
+fn outcomes<'a>(meta: &'a [Meta], results: &'a [Result<Reviewed>]) -> Vec<VideoOut<'a>> {
+    meta.iter()
+        .zip(results)
+        .map(|(m, r)| {
+            let mut out = VideoOut {
+                id: m.id.as_deref(),
+                url: &m.url,
+                title: &m.title,
+                source: &m.source,
+                why: m.why.as_deref(),
+                status: "analyzed",
+                transcript_source: None,
+                duration: None,
+                analysis: None,
+                error: None,
+            };
+            match r {
+                Ok(Some((t, a))) => {
+                    out.title = &t.title;
+                    out.source = t.uploader.as_deref().unwrap_or(&m.source);
+                    out.transcript_source = Some(&t.source);
+                    out.duration = t.duration;
+                    out.analysis = Some(a);
+                }
+                Ok(None) => out.status = "passed",
+                Err(e) => {
+                    out.status = "failed";
+                    out.error = Some(format!("{e:#}"));
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// `tx run --json`.
+#[derive(Serialize)]
+struct ScreenOut<'a> {
+    /// Uploads screened this run.
+    screened: usize,
+    analyzed: usize,
+    passed: usize,
+    failed: usize,
+    /// Uploads left for the next run.
+    later: usize,
+    /// Set when checking the follows for new uploads failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poll_error: Option<String>,
+    videos: Vec<VideoOut<'a>>,
+    debrief: DebriefOut,
+    digest: &'a report::Digest,
+}
+
+#[derive(Serialize)]
+struct DebriefOut {
+    /// Whether this run wrote a new debrief.
+    written: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// `tx channel --json`.
+#[derive(Serialize)]
+struct ChannelOut<'a> {
+    channel: &'a str,
+    /// How many videos the channel has.
+    videos_total: usize,
+    analyzed: usize,
+    failed: usize,
+    /// The picked videos, best first.
+    videos: Vec<VideoOut<'a>>,
+    /// The report on whether the channel is worth following, in markdown.
+    report: &'a str,
+    report_path: &'a std::path::Path,
+}
+
 /// The week's debrief, written by the agent in one go when the analyzed videos changed.
 async fn write_debrief(selected: (PathBuf, Vec<String>)) -> Result<bool> {
     let request = {
@@ -295,11 +420,14 @@ async fn write_debrief(selected: (PathBuf, Vec<String>)) -> Result<bool> {
 }
 
 /// `tx run`: check what the user follows, screen what's new for them, write the digest and,
-/// when the week changed, the debrief. Returns the exit code.
-pub async fn screen(agent: Agent, jobs: usize) -> Result<i32> {
+/// when the week changed, the debrief. Returns the exit code. With `json`, stdout holds only
+/// the JSON result, written at the end, and any failed video makes the exit code 1.
+pub async fn screen(agent: Agent, jobs: usize, json: bool) -> Result<i32> {
     let db: Db = std::sync::Mutex::new(db::connect()?);
+    let mut poll_error = None;
     if let Err(e) = feeds::poll(&db).await {
         eprintln!("tx: checking for new uploads failed: {e:#}");
+        poll_error = Some(format!("{e:#}"));
     }
     let (pending, profile, settings) = {
         let conn = db.lock().unwrap();
@@ -313,6 +441,7 @@ pub async fn screen(agent: Agent, jobs: usize) -> Result<i32> {
     let selected = agent.one_shot()?;
     // Exit 1 only when everything this run tried failed (a broken agent, no network).
     let (mut screened, mut failed) = (0, 0);
+    let (mut meta, mut results) = (Vec::new(), Vec::new());
     if pending.is_empty() {
         eprintln!("tx: nothing new to screen");
     } else {
@@ -327,6 +456,9 @@ pub async fn screen(agent: Agent, jobs: usize) -> Result<i32> {
             })
             .collect();
         let n = list.len();
+        if json {
+            meta = list.iter().map(|j| Meta::of(j, None)).collect();
+        }
         let batch = Batch {
             header: format!(
                 "tx run · {n} new {} · {} at a time · {}",
@@ -342,22 +474,46 @@ pub async fn screen(agent: Agent, jobs: usize) -> Result<i32> {
             jobs,
         };
         screened = n;
-        failed = run_jobs(list, batch, i64::from(settings.notify_min))
-            .await
-            .iter()
-            .filter(|r| r.is_err())
-            .count();
+        results = run_jobs(list, batch, i64::from(settings.notify_min)).await;
+        failed = results.iter().filter(|r| r.is_err()).count();
         if later > 0 {
             eprintln!("tx: {later} more wait for the next run");
         }
     }
-    if let Err(e) = write_debrief(selected).await {
-        eprintln!("tx: the week's debrief failed: {e:#}");
-    }
+    let debrief = match write_debrief(selected).await {
+        Ok(written) => DebriefOut {
+            written,
+            error: None,
+        },
+        Err(e) => {
+            eprintln!("tx: the week's debrief failed: {e:#}");
+            DebriefOut {
+                written: false,
+                error: Some(format!("{e:#}")),
+            }
+        }
+    };
     let d = report::write_digest(&db::connect()?)?;
     crate::notify_digest(&d);
     if let Some(p) = &d.path {
         eprintln!("tx: digest written to {}", p.display());
+    }
+    if json {
+        let videos = outcomes(&meta, &results);
+        let passed = videos.iter().filter(|v| v.status == "passed").count();
+        let incomplete = failed > 0 || poll_error.is_some() || debrief.error.is_some();
+        crate::output::json(&ScreenOut {
+            screened,
+            analyzed: screened - failed - passed,
+            passed,
+            failed,
+            later,
+            poll_error,
+            videos,
+            debrief,
+            digest: &d,
+        })?;
+        return Ok(i32::from(incomplete));
     }
     Ok(i32::from(screened > 0 && failed == screened))
 }
@@ -399,7 +555,15 @@ fn videos_page(reference: &str) -> Result<String> {
 
 /// `tx channel`: every video a YouTube channel has, the ones that fit the user picked by their
 /// agent, analyzed several at a time, then a report on whether the channel is worth following.
-pub async fn channel(reference: &str, top: usize, agent: Agent, jobs: usize) -> Result<()> {
+/// With `json`, stdout holds only the JSON result, written at the end (the report isn't
+/// streamed), and any failed video makes the exit code 1; otherwise it is 0.
+pub async fn channel(
+    reference: &str,
+    top: usize,
+    agent: Agent,
+    jobs: usize,
+    json: bool,
+) -> Result<i32> {
     let page = videos_page(reference)?;
     eprintln!("tx: listing the channel's videos…");
     let info = ytdlp::json(vec!["--flat-playlist".into(), "-J".into(), page.into()]).await?;
@@ -462,28 +626,36 @@ pub async fn channel(reference: &str, top: usize, agent: Agent, jobs: usize) -> 
         }
     );
     let answer = agent::ask_stream(&prompt, &lines.join("\n"), selected.clone(), |_| {}).await?;
-    let picks: Vec<Job> = json_answer(&answer)?
+    let picked = json_answer(&answer)?;
+    let (picks, why): (Vec<Job>, Vec<Option<String>>) = picked
         .as_array()
         .context("the agent didn't return a list")?
         .iter()
-        .filter_map(|p| p["id"].as_str())
-        .filter_map(|id| listed.iter().find(|e| e["id"].as_str() == Some(id)))
+        .filter_map(|p| Some((p["id"].as_str()?, p["why"].as_str())))
+        .filter_map(|(id, why)| Some((listed.iter().find(|e| e["id"].as_str() == Some(id))?, why)))
         .take(top)
-        .map(|e| {
+        .map(|(e, why)| {
             let id = e["id"].as_str().unwrap_or_default();
-            Job {
-                url: format!("https://www.youtube.com/watch?v={id}"),
-                source: name.clone(),
-                title: e["title"].as_str().unwrap_or_default().to_string(),
-                video: None,
-            }
+            (
+                Job {
+                    url: format!("https://www.youtube.com/watch?v={id}"),
+                    source: name.clone(),
+                    title: e["title"].as_str().unwrap_or_default().to_string(),
+                    video: None,
+                },
+                why.map(str::to_string),
+            )
         })
-        .collect();
+        .unzip();
     if picks.is_empty() {
         bail!("the agent picked none of the channel's videos");
     }
     let n = picks.len();
-    let urls: Vec<String> = picks.iter().map(|j| j.url.clone()).collect();
+    let meta: Vec<Meta> = picks
+        .iter()
+        .zip(why)
+        .map(|(j, why)| Meta::of(j, why))
+        .collect();
     let batch = Batch {
         header: format!(
             "tx channel · {name} · {n} of {} videos · {} at a time · {}",
@@ -500,7 +672,8 @@ pub async fn channel(reference: &str, top: usize, agent: Agent, jobs: usize) -> 
     };
     let results = run_jobs(picks, batch, i64::from(settings.notify_min)).await;
     let mut analyses = String::new();
-    for (url, r) in urls.iter().zip(&results) {
+    for (job, r) in meta.iter().zip(&results) {
+        let url = &job.url;
         if let Ok(Some((t, a))) = r {
             analyses.push_str(&format!(
                 "\n### {} ({url})\n{}/5 · {}{}\nVerdict: {}\nTL;DR: {}\n",
@@ -550,20 +723,38 @@ pub async fn channel(reference: &str, top: usize, agent: Agent, jobs: usize) -> 
     let mut printed = false;
     let report = agent::ask_stream(&report_prompt, &analyses, selected, |piece| {
         printed = true;
-        let _ = out.write_all(piece.as_bytes());
-        let _ = out.flush();
+        if !json {
+            let _ = out.write_all(piece.as_bytes());
+            let _ = out.flush();
+        }
     })
     .await?;
-    if !printed {
+    if !printed && !json {
         print!("{report}");
     }
-    println!();
+    if !json {
+        println!();
+    }
     let path = report::write_channel_report(&db::connect()?, &name, &report, &analyses)?;
     eprintln!(
         "\ntx: saved to {}\ntx: to follow it, run `tx onboard`, or ask your app: \"Use tx: follow {name}\"",
         path.display()
     );
-    Ok(())
+    if json {
+        let videos = outcomes(&meta, &results);
+        let failed = videos.iter().filter(|v| v.status == "failed").count();
+        crate::output::json(&ChannelOut {
+            channel: &name,
+            videos_total: all.len(),
+            analyzed: videos.iter().filter(|v| v.status == "analyzed").count(),
+            failed,
+            videos,
+            report: &report,
+            report_path: &path,
+        })?;
+        return Ok(i32::from(failed > 0));
+    }
+    Ok(0)
 }
 
 #[cfg(test)]

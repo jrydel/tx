@@ -24,6 +24,7 @@ clap = { version = "4.6.7", features = ["derive", "env"] }
 tokio.workspace = true
 notify-rust = "4.18.2"
 dirs = "7.0.0"
+serde.workspace = true
 serde_json.workspace = true
 chrono = "0.4.45"
 toml_edit = "0.25.17"

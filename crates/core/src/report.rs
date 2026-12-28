@@ -8,14 +8,14 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Takeaway {
     /// Where it's said, "mm:ss" or "h:mm:ss".
     pub at: Option<String>,
     pub text: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Watch {
     /// skip | skim | watch
     pub advice: String,
@@ -24,7 +24,7 @@ pub struct Watch {
     pub reason: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AgentAnalysis {
     pub relevance: i64,
     pub verdict: String,
@@ -200,6 +200,7 @@ fn entry(v: &Video, full: bool) -> String {
     s
 }
 
+#[derive(Serialize)]
 pub struct Digest {
     pub path: Option<PathBuf>,
     pub markdown: String,

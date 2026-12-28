@@ -1,8 +1,9 @@
 //! Durable transcripts, keyed by video and source. Keep exact exports separate from
 //! structured segments: a timestamped paragraph loses the original cue timings.
 use crate::captions::{self, Transcript};
-use crate::db;
+use crate::{db, ytdlp};
 use anyhow::{Result, ensure};
+use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
@@ -99,11 +100,7 @@ pub(crate) fn save_link(
             let id = youtube.unwrap_or_else(|| {
                 format!("link-{}", sha1_smol::Sha1::from(t.url.as_str()).digest())
             });
-            let published = info["timestamp"]
-                .as_i64()
-                .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
-                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
-                .unwrap_or_default();
+            let published = ytdlp::upload_time(info).unwrap_or_default();
             tx.execute(
                 "INSERT OR IGNORE INTO channels(id,title) VALUES (?1,?2)",
                 params![cid, channel],
@@ -177,27 +174,53 @@ pub fn has(conn: &Connection, id: &str, variant: &str) -> Result<bool> {
         .exists([id, variant])?)
 }
 
-fn read(
+fn read<T>(
     conn: &Connection,
     id: &str,
     variant: Option<&str>,
     column: &str,
-) -> Result<Option<String>> {
+    decode: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>> {
     Ok(conn.prepare_cached(&format!(
         "SELECT {column} FROM transcripts WHERE video_id=?1 AND (?2 IS NULL OR variant=?2)
          ORDER BY CASE variant WHEN 'captions' THEN 0 WHEN 'published' THEN 1 WHEN 'timedout' THEN 3 ELSE 2 END,
                   saved_at DESC,id DESC LIMIT 1"
-    ))?.query_row(params![id,variant], |r| r.get(0)).optional()?)
+    ))?.query_row(params![id,variant], decode).optional()?)
 }
 
 pub fn get(conn: &Connection, id: &str, variant: Option<&str>) -> Result<Option<Transcript>> {
-    read(conn, id, variant, "transcript")?
+    read(conn, id, variant, "transcript", |r| r.get::<_, String>(0))?
         .map(|s| Ok(serde_json::from_str(&s)?))
         .transpose()
 }
 
 pub fn text(conn: &Connection, id: &str, variant: Option<&str>) -> Result<Option<String>> {
-    read(conn, id, variant, "body")
+    read(conn, id, variant, "body", |r| r.get(0))
+}
+
+#[derive(Serialize)]
+pub struct Stored {
+    pub video_id: String,
+    pub variant: String,
+    pub text: String,
+    #[serde(flatten)]
+    pub transcript: Transcript,
+}
+
+/// Read all parts from the same row, even when another process refreshes the transcript.
+pub fn stored(conn: &Connection, id: &str, variant: Option<&str>) -> Result<Option<Stored>> {
+    read(conn, id, variant, "variant,body,transcript", |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))
+    })?
+    .map(|(variant, text, encoded)| {
+        Ok(Stored {
+            video_id: id.to_owned(),
+            variant,
+            text,
+            transcript: serde_json::from_str(&encoded)?,
+        })
+    })
+    .transpose()
 }
 
 #[derive(Serialize)]
@@ -205,12 +228,20 @@ pub struct Hit {
     pub video_id: String,
     pub title: String,
     pub channel: String,
+    /// RFC 3339 upload time; empty when unknown.
+    pub published: String,
     pub variant: String,
     pub snippet: String,
 }
 
-/// Literal phrase search: punctuation in user text is never an FTS operator.
-pub fn search(conn: &Connection, query: &str, limit: i64) -> Result<Vec<Hit>> {
+/// Literal phrase search: punctuation in user text is never an FTS operator. `since` keeps videos
+/// uploaded on or after that day (UTC), leaving out those without a known date.
+pub fn search(
+    conn: &Connection,
+    query: &str,
+    since: Option<NaiveDate>,
+    limit: i64,
+) -> Result<Vec<Hit>> {
     let query = query.trim();
     ensure!(
         !query.is_empty() && limit > 0,
@@ -219,18 +250,20 @@ pub fn search(conn: &Connection, query: &str, limit: i64) -> Result<Vec<Hit>> {
     let phrase = format!("\"{}\"", query.replace('"', "\"\""));
     let hits = conn
         .prepare(
-            "SELECT v.id,v.title,c.title,t.variant,snippet(transcripts_fts,0,'[',']','…',22)
+            "SELECT v.id,v.title,c.title,v.published,t.variant,snippet(transcripts_fts,0,'[',']','…',22)
          FROM transcripts_fts JOIN transcripts t ON t.id=transcripts_fts.rowid
          JOIN videos v ON v.id=t.video_id JOIN channels c ON c.id=v.channel_id
-         WHERE transcripts_fts MATCH ?1 ORDER BY rank,t.id LIMIT ?2",
+         WHERE transcripts_fts MATCH ?1 AND (?3 IS NULL OR date(v.published)>=?3)
+         ORDER BY rank,t.id LIMIT ?2",
         )?
-        .query_map(params![phrase, limit], |r| {
+        .query_map(params![phrase, limit, since.map(|d| d.to_string())], |r| {
             Ok(Hit {
                 video_id: r.get(0)?,
                 title: r.get(1)?,
                 channel: r.get(2)?,
-                variant: r.get(3)?,
-                snippet: r.get(4)?,
+                published: r.get(3)?,
+                variant: r.get(4)?,
+                snippet: r.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -278,13 +311,47 @@ mod tests {
             text(&db, id, Some("precise")).unwrap().unwrap(),
             "alternative"
         );
-        assert!(search(&db, "used to", 10).unwrap().is_empty());
+        assert!(search(&db, "used to", None, 10).unwrap().is_empty());
         assert_eq!(
-            search(&db, "\"quoted phrase\"", 10).unwrap()[0].video_id,
+            search(&db, "\"quoted phrase\"", None, 10).unwrap()[0].video_id,
             id
         );
         db.execute("DELETE FROM transcripts WHERE video_id=?1", [id])
             .unwrap();
-        assert!(search(&db, "quoted", 10).unwrap().is_empty());
+        assert!(search(&db, "quoted", None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn since_includes_its_day_in_utc_and_leaves_out_undated_videos() {
+        let db = db::memory();
+        for (id, published) in [
+            ("undated", ""),
+            ("before", "2026-05-31T23:59:59+00:00"),
+            ("same-day", "2026-06-01T00:00:00+00:00"),
+            // 31 May 23:30 in UTC.
+            ("offset", "2026-06-01T01:30:00+02:00"),
+        ] {
+            let t = Transcript {
+                title: id.into(),
+                url: format!("https://example.com/{id}"),
+                uploader: None,
+                duration: None,
+                source: "captions en".into(),
+                segs: vec![Seg {
+                    start: 0.0,
+                    text: "shared words".into(),
+                }],
+            };
+            save_link(&db, &t, &serde_json::json!({}), "captions", None, None).unwrap();
+            db.execute(
+                "UPDATE videos SET published=?1 WHERE title=?2",
+                [published, id],
+            )
+            .unwrap();
+        }
+        assert_eq!(search(&db, "shared words", None, 10).unwrap().len(), 4);
+        let hits = search(&db, "shared words", NaiveDate::from_ymd_opt(2026, 6, 1), 10).unwrap();
+        let titles: Vec<_> = hits.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, ["same-day"]);
     }
 }

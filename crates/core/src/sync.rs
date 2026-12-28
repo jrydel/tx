@@ -17,6 +17,8 @@ use std::collections::HashSet;
 const CHANNELS_AT_ONCE: usize = 4;
 /// Caption downloads at once; each is a yt-dlp run against YouTube.
 const CAPTIONS_AT_ONCE: usize = 4;
+/// Date lookups that may fail in a row before `fill_dates` stops: YouTube is blocking or offline.
+const MAX_FAILED_LOOKUPS: usize = 5;
 /// Failures listed in the summary before the rest are only counted.
 const MAX_ERRORS: usize = 20;
 
@@ -134,6 +136,18 @@ pub async fn collect(db: &Db, limit: usize, channel: Option<&str>) -> Result<Sum
         })
         .buffer_unordered(CAPTIONS_AT_ONCE);
     while let Some((id, got)) = fetched.next().await {
+        let got = match got {
+            Ok((info, captions)) => {
+                // The feed lists only the newest uploads; this is the date of the older ones.
+                if let Some(published) = ytdlp::upload_time(&info)
+                    && let Err(e) = set_missing_date(&db.lock().unwrap(), &id, &published)
+                {
+                    errors.push(format!("{id}: saving the upload date: {e:#}"));
+                }
+                captions
+            }
+            Err(e) => Err(e),
+        };
         match got {
             Ok(Some(t)) if !t.segs.is_empty() => {
                 let conn = db.lock().unwrap();
@@ -162,6 +176,67 @@ pub async fn collect(db: &Db, limit: usize, channel: Option<&str>) -> Result<Sum
     }
     summary.errors = errors;
     Ok(summary)
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Dates {
+    /// Videos whose upload date was found and saved.
+    pub dated: usize,
+    /// Videos with a transcript that still have no date.
+    pub remaining: usize,
+    pub errors: Vec<String>,
+}
+
+/// Look up the upload dates that stored YouTube transcripts lack, at most `limit`, one at a time so
+/// YouTube doesn't block it. Each date is saved at once, so an interrupted run continues where it
+/// stopped. Statuses stay as they are: a dated old video is still not queued for analysis.
+pub async fn fill_dates(db: &Db, limit: usize) -> Result<Dates> {
+    let ids = undated(&db.lock().unwrap())?;
+    let mut result = Dates {
+        remaining: ids.len(),
+        ..Dates::default()
+    };
+    let mut failed_in_a_row = 0;
+    for id in ids.iter().take(limit) {
+        match feeds::published_at(id).await {
+            Ok(published) => {
+                set_missing_date(&db.lock().unwrap(), id, &published)?;
+                result.dated += 1;
+                result.remaining -= 1;
+                failed_in_a_row = 0;
+            }
+            Err(e) => {
+                result.errors.push(format!("{id}: {e:#}"));
+                failed_in_a_row += 1;
+                if failed_in_a_row == MAX_FAILED_LOOKUPS {
+                    result.errors.push(format!(
+                        "stopped after {MAX_FAILED_LOOKUPS} failures in a row; run it again later"
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// YouTube videos with a stored transcript but no upload date.
+fn undated(conn: &Connection) -> Result<Vec<String>> {
+    Ok(conn
+        .prepare(
+            "SELECT id FROM videos v WHERE published = '' AND url LIKE 'https://www.youtube.com/%' \
+             AND EXISTS (SELECT 1 FROM transcripts t WHERE t.video_id = v.id) ORDER BY id",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn set_missing_date(conn: &Connection, id: &str, published: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE videos SET published = ?1 WHERE id = ?2 AND published = ''",
+        params![published, id],
+    )?;
+    Ok(())
 }
 
 fn watch_url(id: &str) -> String {
@@ -241,11 +316,11 @@ async fn discover(c: &Followed, known: &HashSet<String>, limit: usize) -> Result
                 Plan::Dated(status) => (date.unwrap_or_default(), Standing::New(status)),
                 Plan::Backlog => (String::new(), Standing::New("skipped")),
                 Plan::Lookup => match feeds::published_at(&v.id).await {
-                    Some(p) => {
+                    Ok(p) => {
                         let status = initial_status(&p, c.since.as_deref());
                         (p, Standing::New(status))
                     }
-                    None => (String::new(), Standing::Undated),
+                    Err(_) => (String::new(), Standing::Undated),
                 },
             }
         };
@@ -522,6 +597,55 @@ mod tests {
         assert_eq!(matching("UCbbbbbbbbbbbbbbbbbbbbbb"), ["UCbb"]);
         assert!(matching("@Fire").is_empty());
         assert!(matching("Fireship").is_empty());
+    }
+
+    #[test]
+    fn only_undated_transcripts_are_looked_up_and_a_known_date_or_status_never_changes() {
+        let conn = db::memory();
+        follow(&conn, "UC1", SINCE);
+        save(
+            &conn,
+            "UC1",
+            &[
+                found("undated", "", Standing::New("skipped")),
+                found(
+                    "dated",
+                    "2026-10-01T08:00:00+00:00",
+                    Standing::New("skipped"),
+                ),
+                found("no-captions", "", Standing::New("skipped")),
+            ],
+        )
+        .unwrap();
+        for id in ["undated", "dated"] {
+            let t = Transcript {
+                title: id.into(),
+                url: watch_url(id),
+                uploader: None,
+                duration: None,
+                source: "captions en".into(),
+                segs: vec![Seg {
+                    start: 0.0,
+                    text: "hello".into(),
+                }],
+            };
+            library::store(&conn, id, "captions", &t, None, None).unwrap();
+        }
+        assert_eq!(undated(&conn).unwrap(), ["undated"]);
+        // Later than the follow date, yet a backfilled video must not enter the analysis queue.
+        for id in ["undated", "dated"] {
+            set_missing_date(&conn, id, "2027-01-01T00:00:00+00:00").unwrap();
+        }
+        assert!(undated(&conn).unwrap().is_empty());
+        assert!(db::pending(&conn).unwrap().is_empty());
+        let date = |id| {
+            db::video(&conn, id)
+                .unwrap()
+                .map(|v| v.published)
+                .unwrap_or_default()
+        };
+        assert_eq!(date("undated"), "2027-01-01T00:00:00+00:00");
+        assert_eq!(date("dated"), "2026-10-01T08:00:00+00:00");
     }
 
     #[test]

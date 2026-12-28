@@ -91,7 +91,7 @@ fn avatar_url(url: &str) -> String {
 }
 
 /// "%E3%81%82" -> "あ": handles of channels with non-Latin names are percent-encoded in the page.
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
