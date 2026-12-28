@@ -312,20 +312,18 @@ pub(crate) async fn feed_dates(channel_id: &str) -> Option<HashMap<String, Strin
     }
 }
 
-/// A video's exact upload time, for new ones found without the feed.
-pub(crate) async fn published_at(video_id: &str) -> Option<String> {
+/// A video's exact upload time, for ones the feed doesn't list.
+pub(crate) async fn published_at(video_id: &str) -> Result<String> {
     let info = ytdlp::json(vec![
+        // Only playable formats need a JS runtime; solving for them takes most of the lookup.
+        "--no-js-runtimes".into(),
         "-J".into(),
         "--skip-download".into(),
         "--no-playlist".into(),
         format!("https://www.youtube.com/watch?v={video_id}").into(),
     ])
-    .await
-    .ok()?;
-    let t = info["timestamp"]
-        .as_i64()
-        .or(info["release_timestamp"].as_i64())?;
-    Some(DateTime::from_timestamp(t, 0)?.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+    .await?;
+    ytdlp::upload_time(&info).context("YouTube gave no upload date")
 }
 
 /// Insert unseen videos and episodes of watched channels and podcasts; returns how many were queued.
@@ -387,7 +385,7 @@ pub async fn poll(db: &Db) -> Result<usize> {
                 )
             } else if checked_at.is_some() {
                 // Not there at the last check, so it's new: look up when exactly.
-                let at = published_at(&e.id).await.unwrap_or_else(db::now);
+                let at = published_at(&e.id).await.unwrap_or_else(|_| db::now());
                 (at, "queued")
             } else {
                 // First check without a feed: these uploads predate following. Keep the tab's order.

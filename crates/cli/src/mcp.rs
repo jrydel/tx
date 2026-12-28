@@ -115,6 +115,7 @@ fn tools() -> Value {
         { "name": "search_transcripts", "description": "Search the text of every transcript tx has stored (followed channels' videos, podcast episodes, anything you have transcribed), offline. Returns the matching videos with a snippet each; read one with get_stored_transcript.",
           "inputSchema": { "type": "object", "properties": {
             "query": { "type": "string", "description": "Words or a phrase to find" },
+            "since": { "type": "string", "description": "Only videos uploaded on or after this day, YYYY-MM-DD; leaves out videos without a known date" },
             "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } }, "required": ["query"] },
           "annotations": { "readOnlyHint": true, "openWorldHint": false } },
         { "name": "get_stored_transcript", "description": "The transcript tx has stored for a video or episode id, exactly as saved. Strictly offline: it never fetches or transcribes anything; use get_transcript for that. Long ones come in parts.",
@@ -457,7 +458,13 @@ async fn call(db: &Db, name: &str, args: &Value) -> Result<String> {
         }
         "search_transcripts" => {
             let limit = args["limit"].as_i64().unwrap_or(10).clamp(1, 50);
-            let hits = library::search(&db.lock().unwrap(), str_arg(args, "query")?, limit)?;
+            let since = args["since"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse().context("since must be a date, YYYY-MM-DD"))
+                .transpose()?;
+            let hits = library::search(&db.lock().unwrap(), str_arg(args, "query")?, since, limit)?;
             serde_json::to_string_pretty(&hits)?
         }
         "analysis_history" => {
